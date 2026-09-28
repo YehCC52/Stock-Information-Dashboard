@@ -16,7 +16,7 @@ Prefer decision clarity over feature count. Do not add a new top-level section u
 
 Updated: 2026-08-10
 
-- Test suite: 389 tests passing.
+- Test suite: 392 tests passing.
 - Report output: `reports/YYYY/MM/YYYY-MM-DD.html` plus Markdown and brief text.
 - Markets: `us`, `twse`, `tpex`, and `crypto`; UI groups TWSE/TPEX under Taiwan.
 - Data policy: free sources by default; no paid API dependency.

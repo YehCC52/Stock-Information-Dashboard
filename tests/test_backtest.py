@@ -30,8 +30,16 @@ from stock_daily_research.backtest_data import (
     normalize_history_frame,
     price_history_quality,
 )
-from stock_daily_research.backtest_runner import _fingerprint, run_backtest
+from stock_daily_research.backtest_report import render_backtest_html
+from stock_daily_research.backtest_runner import (
+    BacktestDataUnavailableError,
+    BacktestSetupError,
+    _fingerprint,
+    _require_price_repair_dependency,
+    run_backtest,
+)
 from stock_daily_research.models import (
+    BacktestResult,
     BacktestSettings,
     BacktestSignal,
     TickerConfig,
@@ -169,6 +177,107 @@ def test_yfinance_history_requests_repair_and_adjustment(
     assert calls["auto_adjust"] is True
     assert calls["actions"] is False
     assert calls["raise_errors"] is True
+
+
+def test_missing_price_repair_dependency_has_actionable_install_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing_dependency(_name: str) -> object:
+        raise ModuleNotFoundError("No module named 'scipy'")
+
+    monkeypatch.setattr(
+        "stock_daily_research.backtest_runner.import_module",
+        missing_dependency,
+    )
+
+    with pytest.raises(
+        BacktestSetupError,
+        match=r"python -m pip install -e \.",
+    ):
+        _require_price_repair_dependency()
+
+
+def test_empty_market_report_explains_that_zero_is_not_a_result() -> None:
+    settings = BacktestSettings(
+        start_date=date(2025, 1, 1),
+        end_date=date(2026, 1, 1),
+        warmup_sessions=120,
+        lookback_sessions=120,
+    )
+    ticker = TickerConfig("TEST", "Test Company", market="us")
+    market = run_market_backtest(
+        [ticker],
+        {},
+        settings,
+        default_market_assumptions("us"),
+    )
+    result = BacktestResult(
+        run_id="bt-empty",
+        generated_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        strategy="右側交易",
+        rule_version="test",
+        requested_start=settings.start_date,
+        requested_end=settings.end_date,
+        data_source="test",
+        price_basis="adjusted daily OHLCV",
+        config_hash="config",
+        data_fingerprint="data",
+        result_fingerprint="result",
+        deterministic_replay_passed=True,
+        settings=settings,
+        markets=[market],
+    )
+
+    html = render_backtest_html(result)
+
+    assert "尚未載入美股回測行情" in html
+    assert "這不是 0%" not in html
+    assert "不顯示 0% 或 N/A" in html
+    assert "python run_backtest.py --market us --refresh-data" in html
+    assert 'class="metrics"' not in html
+    assert " 至 </span>" not in html
+
+
+def test_runner_rejects_offline_run_before_cache_exists(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / "watchlist.yaml"
+    config_path.write_text(
+        """
+settings:
+  report_timezone: Asia/Taipei
+tickers:
+  - symbol: TEST
+    company_name: Test Company
+    market: us
+    currency: USD
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    settings = BacktestSettings(
+        start_date=date(2025, 1, 1),
+        end_date=date(2026, 1, 1),
+        warmup_sessions=120,
+        lookback_sessions=120,
+    )
+
+    with pytest.raises(
+        BacktestDataUnavailableError,
+        match=r"不要加 `--offline`",
+    ):
+        run_backtest(
+            config_path=config_path,
+            settings=settings,
+            markets=("us",),
+            output_dir=tmp_path / "reports",
+            db_path=tmp_path / "stock.sqlite3",
+            offline=True,
+            verify_replay=False,
+            progress=False,
+        )
+
+    assert not (tmp_path / "reports").exists()
 
 
 def test_price_history_quality_flags_sparse_stale_and_suspicious_rows() -> None:

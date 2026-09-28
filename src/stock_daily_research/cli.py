@@ -44,6 +44,14 @@ def main() -> None:
     parser.add_argument("--no-valuation", action="store_true", help="Skip yfinance valuation and earnings fetching.")
     parser.add_argument("--no-macro", action="store_true", help="Skip official macro calendar fetching.")
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        help=(
+            "Do not call external providers; build from dated SQLite caches and "
+            "still enforce current-report price/technical integrity checks."
+        ),
+    )
+    parser.add_argument(
         "--no-taiwan-data",
         action="store_true",
         help="Skip official Taiwan revenue, institutional-flow, futures-position, and market-margin data fetching.",
@@ -76,6 +84,7 @@ def main() -> None:
         notify_telegram=args.notify_telegram,
         import_research_state_path=args.import_research_state,
         history_days=max(7, int(args.history_days)),
+        offline=args.offline,
     )
     print(f"Generated report for {report.report_date.isoformat()} in {report_output_dir(args.output_dir, report.report_date)}")
 

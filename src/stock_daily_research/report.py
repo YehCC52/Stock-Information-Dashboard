@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import re
+import tempfile
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from math import isfinite
@@ -196,7 +198,11 @@ def render_markdown_report(report: DailyReport, template_dir: str | Path | None 
     )
 
 
-def render_html_report(report: DailyReport, template_dir: str | Path | None = None) -> str:
+def render_html_report(
+    report: DailyReport,
+    template_dir: str | Path | None = None,
+    local_api_token: str = "",
+) -> str:
     env = _build_environment(template_dir, autoescape_html=True)
     env.filters["pe_class"] = pe_class
     env.filters["earnings_urgency"] = lambda value: earnings_urgency(value, report.report_date)
@@ -249,7 +255,13 @@ def render_html_report(report: DailyReport, template_dir: str | Path | None = No
     env.filters["premarket_change"] = lambda item: premarket_change_pct(report, item.ticker.symbol)
     env.filters["position_view"] = position_view
     env.filters["eps_revision_class"] = eps_revision_class
-    env.filters["eps_outlook"] = eps_outlook
+    env.filters["eps_outlook"] = lambda item: eps_outlook(item, report.report_date)
+    env.filters["fundamental_metric"] = lambda item, key: fundamental_metric_provenance(
+        item, key, report.report_date
+    )
+    env.filters["valuation_pe"] = lambda item: valuation_pe_display(
+        item, report.report_date
+    )
     env.filters["analyst_consensus"] = lambda item: analyst_consensus(item, report.report_date)
     env.filters["named_analyst_targets"] = lambda item: named_analyst_targets(item, report.report_date)
     env.filters["source_reliability"] = source_reliability
@@ -281,6 +293,7 @@ def render_html_report(report: DailyReport, template_dir: str | Path | None = No
     map_markets = sector_map_markets(report)
     return template.render(
         report=report,
+        local_api_token=local_api_token,
         metric_labels=METRIC_LABELS,
         summary=build_summary(report),
         taiwan_market=taiwan_market_pulse_view(report),
@@ -344,16 +357,83 @@ def render_html_report(report: DailyReport, template_dir: str | Path | None = No
     )
 
 
-def write_report(report: DailyReport, output_dir: str | Path) -> ReportPaths:
+def write_report(
+    report: DailyReport,
+    output_dir: str | Path,
+    local_api_token: str = "",
+) -> ReportPaths:
     output_path = report_output_dir(output_dir, report.report_date)
     output_path.mkdir(parents=True, exist_ok=True)
     markdown_path = output_path / f"{report.report_date.isoformat()}.md"
     html_path = output_path / f"{report.report_date.isoformat()}.html"
     brief_path = output_path / f"{report.report_date.isoformat()}-brief.txt"
-    markdown_path.write_text(_strip_bom(render_markdown_report(report)), encoding="utf-8")
-    html_path.write_text(_strip_bom(render_html_report(report)), encoding="utf-8")
-    brief_path.write_text(portfolio_brief(report), encoding="utf-8")
-    return ReportPaths(markdown=markdown_path, html=html_path, brief=brief_path)
+    paths = ReportPaths(markdown=markdown_path, html=html_path, brief=brief_path)
+    rendered = {
+        markdown_path: _strip_bom(render_markdown_report(report)),
+        html_path: _strip_bom(
+            render_html_report(report, local_api_token=local_api_token)
+        ),
+        brief_path: portfolio_brief(report),
+    }
+    _validate_rendered_report(report.report_date, rendered)
+
+    staged: dict[Path, Path] = {}
+    try:
+        for target, content in rendered.items():
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                dir=output_path,
+            )
+            temporary = Path(temporary_name)
+            staged[target] = temporary
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+        for target, temporary in staged.items():
+            os.replace(temporary, target)
+        validate_report_paths(paths, report.report_date)
+    finally:
+        for temporary in staged.values():
+            temporary.unlink(missing_ok=True)
+    return paths
+
+
+def validate_report_paths(paths: ReportPaths, report_date: date) -> None:
+    """Confirm all three published artifacts are complete and for one date."""
+    contents: dict[Path, str] = {}
+    for path in (paths.markdown, paths.html, paths.brief):
+        if not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError(f"報表產物不存在或為空：{path}")
+        try:
+            contents[path] = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError(f"報表產物無法以 UTF-8 讀取：{path}") from exc
+    _validate_rendered_report(report_date, contents)
+
+
+def _validate_rendered_report(report_date: date, contents: dict[Path, str]) -> None:
+    expected_date = report_date.isoformat()
+    by_suffix = {path.suffix: content for path, content in contents.items()}
+    html = by_suffix.get(".html", "")
+    markdown = by_suffix.get(".md", "")
+    brief = by_suffix.get(".txt", "")
+    failures: list[str] = []
+    if not html.lower().startswith("<!doctype html>") or "</html>" not in html.lower():
+        failures.append("HTML 結構不完整")
+    if f"每日股票研究 - {expected_date}" not in html:
+        failures.append("HTML 日期或標題不符")
+    if not markdown.startswith(f"# Daily Stock Research - {expected_date}"):
+        failures.append("Markdown 日期或標題不符")
+    if not brief.startswith(f"Portfolio Brief - {expected_date}"):
+        failures.append("摘要日期或標題不符")
+    if any(text.startswith("\ufeff") for text in (html, markdown, brief)):
+        failures.append("報表含有 UTF-8 BOM")
+    if "{{" in html or "{%" in html:
+        failures.append("HTML 含有未完成的模板標記")
+    if failures:
+        raise RuntimeError("報表產物檢查失敗：" + "；".join(failures))
 
 
 def _strip_bom(text: str) -> str:
@@ -6794,7 +6874,81 @@ def eps_revision_class(value: object) -> str:
     return "flat"
 
 
-def eps_outlook(item: TickerReport) -> dict[str, object]:
+def _fundamental_metric_metadata(metrics: dict[str, object], key: str) -> tuple[date | None, str]:
+    dates = metrics.get("fundamentals_as_of_dates")
+    sources = metrics.get("fundamentals_sources")
+    raw_date = dates.get(key) if isinstance(dates, dict) else None
+    raw_source = sources.get(key) if isinstance(sources, dict) else ""
+    try:
+        as_of = date.fromisoformat(str(raw_date)[:10]) if raw_date else None
+    except ValueError:
+        as_of = None
+    return as_of, str(raw_source or "")
+
+
+def _valuation_source_label(source: str) -> str:
+    if source == "yfinance":
+        return "Yahoo Finance"
+    return source or "估值快取"
+
+
+def fundamental_metric_provenance(
+    item: TickerReport,
+    key: str,
+    anchor: date,
+) -> dict[str, object]:
+    """Describe a cached fundamental field without conflating it with price age."""
+    if not item.valuation:
+        return {"available": False, "stale": False, "title": ""}
+    as_of, source = _fundamental_metric_metadata(item.valuation.metrics, key)
+    if as_of is None:
+        return {"available": False, "stale": False, "title": ""}
+    age_days = max(0, (anchor - as_of).days)
+    source_label = _valuation_source_label(source)
+    return {
+        "available": True,
+        "stale": age_days > 7,
+        "title": (
+            f"基本面／預估資料：{source_label}，擷取 {as_of.isoformat()}"
+            f"（{age_days} 天前）；價格與技術指標維持目前日線來源。"
+        ),
+    }
+
+
+def valuation_pe_display(
+    item: TickerReport,
+    anchor: date,
+) -> dict[str, object]:
+    """Prefer FY1 P/E, but clearly fall back to official TTM P/E."""
+    metrics = item.valuation.metrics if item.valuation else {}
+    forward = _as_float(metrics.get("forward_pe"))
+    trailing = _as_float(metrics.get("trailing_pe"))
+    if forward is not None:
+        key, value, basis = "forward_pe", forward, "FY1"
+    elif trailing is not None:
+        key, value, basis = "trailing_pe", trailing, "TTM"
+    else:
+        return {
+            "available": False,
+            "value": None,
+            "basis": "",
+            "stale": False,
+            "title": "沒有可靠的 FY1 或 TTM P/E",
+        }
+    provenance = fundamental_metric_provenance(item, key, anchor)
+    title = f"{basis} P/E {value:.2f}"
+    if provenance["available"]:
+        title += f"｜{provenance['title']}"
+    return {
+        "available": True,
+        "value": value,
+        "basis": basis,
+        "stale": bool(provenance["stale"]),
+        "title": title,
+    }
+
+
+def eps_outlook(item: TickerReport, anchor: date | None = None) -> dict[str, object]:
     """Compact, non-misleading TTM-to-FY1 EPS view for the valuation table."""
     metrics = item.valuation.metrics if item.valuation else {}
     ttm_eps = _as_float(metrics.get("ttm_eps"))
@@ -6845,12 +6999,20 @@ def eps_outlook(item: TickerReport) -> dict[str, object]:
         title_parts.append(f"FY1 EPS {next_fy_eps:.2f}")
     if signal_label:
         title_parts.append(signal_label)
+    provenance = [
+        fundamental_metric_provenance(item, key, anchor or item.valuation.as_of_date)
+        for key in ("ttm_eps", "forward_eps", "next_fy_eps")
+    ] if item.valuation else []
+    dated = [row for row in provenance if row["available"]]
+    if dated:
+        title_parts.append(str(dated[0]["title"]))
     return {
         "value_label": value_label,
         "signal_label": signal_label,
         "growth": round(growth, 2) if growth is not None else None,
         "tone": tone,
         "title": "｜".join(title_parts),
+        "stale": any(bool(row["stale"]) for row in dated),
     }
 
 
@@ -7038,6 +7200,7 @@ def analyst_consensus(item: TickerReport, anchor: date) -> dict[str, object]:
         "range_label": "",
         "opinion_count": None,
         "as_of_label": "",
+        "source_label": "",
         "stale": False,
         "title": "分析師共識資料不足",
     }
@@ -7047,11 +7210,26 @@ def analyst_consensus(item: TickerReport, anchor: date) -> dict[str, object]:
     metrics = item.valuation.metrics
     median_target = _as_float(metrics.get("analyst_target_median"))
     mean_target = _as_float(metrics.get("analyst_target_mean"))
-    target = median_target if median_target is not None and median_target > 0 else mean_target
+    median_as_of, _median_source = _fundamental_metric_metadata(metrics, "analyst_target_median")
+    mean_as_of, _mean_source = _fundamental_metric_metadata(metrics, "analyst_target_mean")
+    # A stale cached median must not hide a fresh, explicitly sourced target
+    # from the live fallback. When both observations have the same date (or no
+    # per-field metadata), retain the usual median preference.
+    median_is_current_enough = (
+        median_as_of is None
+        or mean_as_of is None
+        or median_as_of >= mean_as_of
+    )
+    use_median = (
+        median_target is not None
+        and median_target > 0
+        and median_is_current_enough
+    )
+    target = median_target if use_median else mean_target
     if target is None or target <= 0:
         return unavailable
 
-    reference_kind = "中位" if median_target is not None and median_target > 0 else "平均"
+    reference_kind = "中位" if use_median else "平均"
     current = _as_float(metrics.get("last_close"))
     upside = (target / current - 1.0) * 100.0 if current is not None and current > 0 else None
     low = _as_float(metrics.get("analyst_target_low"))
@@ -7062,12 +7240,27 @@ def analyst_consensus(item: TickerReport, anchor: date) -> dict[str, object]:
 
     opinion_value = _as_float(metrics.get("analyst_opinion_count"))
     opinion_count = int(round(opinion_value)) if opinion_value is not None and opinion_value > 0 else None
-    as_of = item.valuation.as_of_date
+    target_key = "analyst_target_median" if reference_kind == "中位" else "analyst_target_mean"
+    as_of, source = _fundamental_metric_metadata(metrics, target_key)
+    if as_of is None:
+        as_of = item.valuation.as_of_date
+    source_label = _valuation_source_label(source or item.valuation.source)
     age_days = max(0, (anchor - as_of).days)
     stale = age_days > 7
     upside_label = format_pct(upside) if upside is not None else ""
+    is_nasdaq_one_year_target = "Nasdaq 公開摘要與 EPS" in source_label
+    source_display = (
+        f"{source_label} 一年目標價"
+        if is_nasdaq_one_year_target
+        else f"{source_label} 分析師共識"
+    )
+    # Nasdaq's public summary exposes one target only. Do not attach an old
+    # Yahoo range or analyst count to that newer but different observation.
+    if is_nasdaq_one_year_target:
+        range_label = ""
+        opinion_count = None
     title_parts = [
-        f"Yahoo Finance 分析師共識（{reference_kind}）",
+        source_display if is_nasdaq_one_year_target else f"{source_display}（{reference_kind}）",
         f"目標價 {item.ticker.currency} {target:,.2f}",
     ]
     if upside_label:
@@ -7091,6 +7284,7 @@ def analyst_consensus(item: TickerReport, anchor: date) -> dict[str, object]:
         "range_label": range_label,
         "opinion_count": opinion_count,
         "as_of_label": as_of.isoformat(),
+        "source_label": source_display,
         "stale": stale,
         "title": "｜".join(title_parts),
     }

@@ -137,6 +137,7 @@ def _environment(
 def _market_view(market: BacktestMarketResult) -> dict[str, Any]:
     return {
         "result": market,
+        "data_state": _market_data_state(market),
         "chart": _chart_points(market),
         "trade_rows": [_trade_view(trade) for trade in market.trades],
         "robustness": _robustness_view(market),
@@ -190,6 +191,31 @@ def _market_view(market: BacktestMarketResult) -> dict[str, Any]:
                 "time_exit": "持有期到期",
                 "period_end": "回測期結束",
             },
+        ),
+    }
+
+
+def _market_data_state(market: BacktestMarketResult) -> dict[str, Any]:
+    symbols_with_data = int(
+        market.diagnostics.get("symbols_with_data", 0)
+    )
+    actual_sessions = int(market.diagnostics.get("actual_sessions", 0))
+    available = bool(
+        symbols_with_data > 0
+        and actual_sessions > 0
+        and market.equity_curve
+    )
+    market_argument = {
+        "us": "us",
+        "taiwan": "taiwan",
+        "crypto": "crypto",
+    }.get(market.market, market.market)
+    return {
+        "available": available,
+        "symbols_with_data": symbols_with_data,
+        "actual_sessions": actual_sessions,
+        "retry_command": (
+            f"python run_backtest.py --market {market_argument} --refresh-data"
         ),
     }
 

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import json
+import socket
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import requests
 
@@ -13,6 +18,7 @@ from .models import (
     TaiwanMarketSnapshot,
     TaiwanMarketStockSnapshot,
     TickerConfig,
+    ValuationSnapshot,
 )
 
 
@@ -30,7 +36,14 @@ TWSE_COMPANY_PROFILE_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L"
 TPEX_COMPANY_PROFILE_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"
 TPEX_DAILY_CLOSE_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
 TPEX_MARKET_HIGHLIGHT_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainborad_highlight"
-_MARKET_HISTORY_SESSIONS = 6
+TWSE_VALUATION_URL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
+TPEX_VALUATION_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
+# Keep enough official closes to calculate RSI-14 and short-term technicals
+# when Yahoo Finance is unavailable.  The report still renders the compact
+# market pulse from the most recent sessions; the extra rows are used for
+# per-ticker fallback calculations and cached for later outages.
+MARKET_HISTORY_SESSIONS = 20
+_MARKET_HISTORY_SESSIONS = MARKET_HISTORY_SESSIONS
 _INDUSTRY_NAMES = {
     "01": "\u6c34\u6ce5\u5de5\u696d",
     "02": "\u98df\u54c1\u5de5\u696d",
@@ -80,6 +93,7 @@ class TaiwanMarketFetchResult:
     institutional_market: list[TaiwanInstitutionalMarketSnapshot] = field(default_factory=list)
     market_pulse: list[TaiwanMarketPulseSnapshot] = field(default_factory=list)
     market_stocks: list[TaiwanMarketStockSnapshot] = field(default_factory=list)
+    valuations: dict[str, ValuationSnapshot] = field(default_factory=dict)
 
 
 class TaiwanMarketDataProvider:
@@ -105,6 +119,7 @@ class TaiwanMarketDataProvider:
             if include_market_pulse is None
             else include_market_pulse
         )
+        self._dns_unavailable_hosts: set[str] = set()
 
     def fetch(self, tickers: list[TickerConfig], report_date: date) -> TaiwanMarketFetchResult:
         twse_tickers = [ticker for ticker in tickers if ticker.market == "twse"]
@@ -148,6 +163,12 @@ class TaiwanMarketDataProvider:
                 include_tpex=bool(tpex_tickers),
                 flow_by_symbol=flow_by_symbol,
             )
+
+        valuations = self._official_valuation_snapshots(
+            taiwan_tickers,
+            retrieved_at,
+            warnings,
+        )
 
         snapshots: dict[str, TaiwanMarketSnapshot] = {}
         for ticker in taiwan_tickers:
@@ -193,7 +214,72 @@ class TaiwanMarketDataProvider:
             institutional_market=institutional_market,
             market_pulse=market_pulse,
             market_stocks=market_stocks,
+            valuations=valuations,
         )
+
+    def _official_valuation_snapshots(
+        self,
+        tickers: list[TickerConfig],
+        retrieved_at: datetime,
+        warnings: list[str],
+    ) -> dict[str, ValuationSnapshot]:
+        """Fetch exchange-published TTM valuation fields for Taiwan companies.
+
+        TWSE/TPEx publish trailing P/E, P/B and dividend yield but not FY1
+        analyst forecasts.  Preserve that distinction: this method never maps
+        a trailing multiple into ``forward_pe``.
+        """
+        output: dict[str, ValuationSnapshot] = {}
+        by_market = {
+            "twse": [ticker for ticker in tickers if ticker.market == "twse" and ticker.has_fundamentals],
+            "tpex": [ticker for ticker in tickers if ticker.market == "tpex" and ticker.has_fundamentals],
+        }
+        configs = {
+            "twse": (
+                TWSE_VALUATION_URL,
+                TWSE_COMPANY_PROFILE_URL,
+                "TWSE 官方本益比／公司資料",
+            ),
+            "tpex": (
+                TPEX_VALUATION_URL,
+                TPEX_COMPANY_PROFILE_URL,
+                "TPEx 官方本益比／公司資料",
+            ),
+        }
+        for market, market_tickers in by_market.items():
+            if not market_tickers:
+                continue
+            valuation_url, profile_url, source = configs[market]
+            try:
+                valuation_payload = self._get_json(valuation_url)
+                profile_payload = self._get_json(profile_url)
+            except requests.RequestException:
+                warnings.append(f"{source}暫時無法取得。")
+                continue
+            rows = _official_valuation_rows(valuation_payload, market)
+            profiles = _company_profile_rows(profile_payload, market)
+            for ticker in market_tickers:
+                code = ticker.display_symbol
+                row = rows.get(code)
+                if row is None:
+                    continue
+                profile = profiles.get(code, {})
+                metrics: dict[str, object] = {
+                    "trailing_pe": row.get("trailing_pe"),
+                    "price_to_book": row.get("price_to_book"),
+                    "dividend_yield": row.get("dividend_yield"),
+                    "reported_issued_shares": _number_value(
+                        str(profile.get("issued_shares", ""))
+                    ),
+                }
+                output[ticker.symbol] = ValuationSnapshot(
+                    ticker=ticker.symbol,
+                    as_of_date=row["as_of_date"],
+                    source=source,
+                    metrics=metrics,
+                    retrieved_at=retrieved_at,
+                )
+        return output
 
     def _margin_maintenance_overview(
         self,
@@ -294,8 +380,8 @@ class TaiwanMarketDataProvider:
     def _monthly_revenue(self, url: str, source: str, warnings: list[str]) -> dict[str, dict[str, object]]:
         try:
             payload = self._get_json(url)
-        except requests.RequestException as exc:
-            warnings.append(f"{source} monthly revenue unavailable: {exc}")
+        except requests.RequestException:
+            warnings.append(f"{source} monthly revenue temporarily unavailable.")
             return {}
         if not isinstance(payload, list):
             warnings.append(f"{source} monthly revenue unavailable: unexpected payload.")
@@ -319,8 +405,8 @@ class TaiwanMarketDataProvider:
     def _cash_dividends(self, url: str, source: str, warnings: list[str]) -> dict[str, dict[str, object]]:
         try:
             payload = self._get_json(url)
-        except requests.RequestException as exc:
-            warnings.append(f"{source} dividend data unavailable: {exc}")
+        except requests.RequestException:
+            warnings.append(f"{source} dividend data temporarily unavailable.")
             return {}
         if not isinstance(payload, list):
             warnings.append(f"{source} dividend data unavailable: unexpected payload.")
@@ -385,8 +471,8 @@ class TaiwanMarketDataProvider:
     ) -> dict[str, dict[str, object]]:
         try:
             payload = self._get_json(TPEX_INSTITUTIONAL_URL)
-        except requests.RequestException as exc:
-            warnings.append(f"TPEx institutional-flow data unavailable: {exc}")
+        except requests.RequestException:
+            warnings.append("TPEx institutional-flow data temporarily unavailable.")
             return {}
         rows = _tpex_institutional_rows(payload, before_or_on=report_date)
         if not rows:
@@ -412,7 +498,9 @@ class TaiwanMarketDataProvider:
                 warnings,
             )
             seen_dates: set[date] = set()
-            for offset in range(18):
+            # Twenty valid sessions can span more than a calendar month when
+            # exchange holidays are present, so scan a wider window.
+            for offset in range(35):
                 candidate = report_date - timedelta(days=offset)
                 if candidate.weekday() >= 5:
                     continue
@@ -454,8 +542,8 @@ class TaiwanMarketDataProvider:
             )
             try:
                 close_payload = self._get_json(TPEX_DAILY_CLOSE_URL)
-            except requests.RequestException as exc:
-                warnings.append(f"TPEx whole-market close data unavailable: {exc}")
+            except requests.RequestException:
+                warnings.append("TPEx whole-market close data temporarily unavailable.")
                 close_payload = None
             tpex_pulses, tpex_stocks = _tpex_market_sessions(
                 close_payload,
@@ -470,8 +558,8 @@ class TaiwanMarketDataProvider:
 
             try:
                 highlight_payload = self._get_json(TPEX_MARKET_HIGHLIGHT_URL)
-            except requests.RequestException as exc:
-                warnings.append(f"TPEx market highlight unavailable: {exc}")
+            except requests.RequestException:
+                warnings.append("TPEx market highlight temporarily unavailable.")
                 highlight_payload = None
             official_pulse = _tpex_market_highlight_snapshot(
                 highlight_payload,
@@ -506,8 +594,8 @@ class TaiwanMarketDataProvider:
     ) -> dict[str, dict[str, str]]:
         try:
             payload = self._get_json(url)
-        except requests.RequestException as exc:
-            warnings.append(f"{source} company classification unavailable: {exc}")
+        except requests.RequestException:
+            warnings.append(f"{source} company classification temporarily unavailable.")
             return {}
         profiles = _company_profile_rows(payload, source.lower())
         if not profiles:
@@ -517,18 +605,106 @@ class TaiwanMarketDataProvider:
         return profiles
 
     def _get_json(self, url: str, params: dict[str, str] | None = None) -> object:
+        host = urlsplit(url).hostname or ""
+        if host in self._dns_unavailable_hosts:
+            raise requests.exceptions.ConnectionError(f"DNS unavailable for {host}")
         last_error: requests.RequestException | None = None
         for attempt in range(2):
             try:
                 response = requests.get(url, params=params, timeout=self.timeout_seconds)
                 response.raise_for_status()
                 return response.json()
+            except requests.exceptions.SSLError as exc:
+                if _should_use_macos_tpex_tls_fallback(url):
+                    return _get_tpex_json_with_macos_curl(
+                        url,
+                        params=params,
+                        timeout_seconds=self.timeout_seconds,
+                        original_error=exc,
+                    )
+                last_error = exc
             except requests.RequestException as exc:
                 last_error = exc
-                if attempt == 0:
-                    time.sleep(1)
+                if _is_dns_resolution_failure(exc):
+                    self._dns_unavailable_hosts.add(host)
+                    raise
+            if attempt == 0:
+                time.sleep(1)
         assert last_error is not None
         raise last_error
+
+
+def _is_dns_resolution_failure(exc: BaseException) -> bool:
+    current: BaseException | None = exc
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, socket.gaierror) or current.__class__.__name__ == "NameResolutionError":
+            return True
+        current = current.__cause__ or current.__context__
+    text = str(exc)
+    return "NameResolutionError" in text or "Failed to resolve" in text
+
+
+def _should_use_macos_tpex_tls_fallback(url: str) -> bool:
+    """Use SecureTransport only for macOS's TPEx OpenAPI certificate mismatch.
+
+    Homebrew Python links against OpenSSL, which currently rejects the TPEx
+    certificate's Subject Key Identifier extension.  macOS's system curl uses
+    SecureTransport and still performs hostname and CA validation.  This is a
+    narrow compatibility fallback, never an opt-out of certificate validation.
+    """
+
+    return sys.platform == "darwin" and url.startswith("https://www.tpex.org.tw/openapi/")
+
+
+def _get_tpex_json_with_macos_curl(
+    url: str,
+    *,
+    params: dict[str, str] | None,
+    timeout_seconds: int,
+    original_error: requests.exceptions.SSLError,
+) -> object:
+    """Fetch a TPEx OpenAPI payload with macOS's certificate-validating curl."""
+
+    prepared_url = requests.Request("GET", url, params=params).prepare().url
+    command = [
+        "/usr/bin/curl",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--connect-timeout",
+        str(timeout_seconds),
+        "--max-time",
+        str(timeout_seconds),
+        prepared_url,
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=False,
+            timeout=timeout_seconds + 1,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError) as exc:
+        raise requests.exceptions.SSLError(
+            "TPEx TLS compatibility fallback failed after Python certificate "
+            f"verification failed: {exc}"
+        ) from original_error
+
+    stdout = completed.stdout
+    try:
+        payload_text = stdout.decode("utf-8") if isinstance(stdout, bytes) else str(stdout)
+        return json.loads(payload_text)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise requests.exceptions.RequestException(
+            "TPEx TLS compatibility fallback returned an invalid response."
+        ) from exc
 
 
 def _company_profile_rows(
@@ -553,6 +729,10 @@ def _company_profile_rows(
                 "\u516c\u53f8\u540d\u7a31",
             )
             industry_code = _text(row, "\u7522\u696d\u5225")
+            issued_shares = _text(
+                row,
+                "\u5df2\u767c\u884c\u666e\u901a\u80a1\u6578\u6216TDR\u539f\u80a1\u767c\u884c\u80a1\u6578",
+            )
         else:
             code = _text(row, "SecuritiesCompanyCode", "CompanyCode")
             name = _text(
@@ -566,6 +746,7 @@ def _company_profile_rows(
                 "SecuritiesIndustryCode",
                 "IndustryCode",
             )
+            issued_shares = _text(row, "IssueShares")
         code = code.strip()
         industry_code = industry_code.strip().zfill(2) if industry_code else ""
         if not code:
@@ -577,6 +758,41 @@ def _company_profile_rows(
                 industry_code,
                 "\u672a\u5206\u985e",
             ),
+            "issued_shares": issued_shares,
+        }
+    return output
+
+
+def _official_valuation_rows(
+    payload: object,
+    market: str,
+) -> dict[str, dict[str, object]]:
+    """Normalize latest official TWSE/TPEx trailing valuation rows."""
+    if not isinstance(payload, list):
+        return {}
+    output: dict[str, dict[str, object]] = {}
+    for row in payload:
+        if not isinstance(row, dict):
+            continue
+        if market == "twse":
+            code = _text(row, "Code")
+            as_of = _taiwan_date(_text(row, "Date"))
+            trailing_pe = _number(row, "PEratio")
+            price_to_book = _number(row, "PBratio")
+            dividend_yield = _number(row, "DividendYield")
+        else:
+            code = _text(row, "SecuritiesCompanyCode")
+            as_of = _taiwan_date(_text(row, "Date"))
+            trailing_pe = _number(row, "PriceEarningRatio")
+            price_to_book = _number(row, "PriceBookRatio")
+            dividend_yield = _number(row, "YieldRatio")
+        if not code or as_of is None:
+            continue
+        output[code] = {
+            "as_of_date": as_of,
+            "trailing_pe": trailing_pe,
+            "price_to_book": price_to_book,
+            "dividend_yield": dividend_yield,
         }
     return output
 

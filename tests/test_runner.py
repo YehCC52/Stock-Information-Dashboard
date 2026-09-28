@@ -1,11 +1,16 @@
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
 from unittest.mock import patch
 
-from stock_daily_research.models import DailyReport, InvestmentPlan, MarketContext, MarketSentiment, PositionConfig, PremarketSnapshot, ResearchDefaults, TickerConfig, TickerReport, TickerResearchState, ValuationSnapshot
-from stock_daily_research.runner import _apply_plan_defaults, _apply_position_overrides, _fetch_one_ticker, _has_usable_valuation, _right_side_history_status, run_daily
-from stock_daily_research.storage import init_db, save_report
+import stock_daily_research.runner as runner
+from stock_daily_research.models import DailyReport, InvestmentPlan, MarketContext, MarketSentiment, PositionConfig, PremarketSnapshot, ResearchDefaults, TaiwanMarketStockSnapshot, TickerConfig, TickerReport, TickerResearchState, ValuationSnapshot
+from stock_daily_research.runner import _apply_earnings_fallbacks, _apply_fundamental_fallbacks, _apply_plan_defaults, _apply_position_overrides, _apply_taiwan_official_price_fallbacks, _apply_taiwan_official_valuations, _compact_global_warnings, _fetch_one_ticker, _has_usable_valuation, _report_integrity_findings, _retry_missing_us_fundamentals, _right_side_history_status, run_daily
+from stock_daily_research.storage import init_db, save_report, save_valuation
+
+
+_ORIGINAL_YAHOO_HEALTH_CHECK = runner._yahoo_finance_available
 
 
 CONFIG_BODY = """
@@ -22,6 +27,12 @@ tickers:
 """
 
 
+@pytest.fixture(autouse=True)
+def _assume_yahoo_dns_is_available(monkeypatch):
+    """Keep runner tests deterministic; health-check behavior has its own test."""
+    monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: True)
+
+
 def test_right_side_history_status_requires_execution_ready() -> None:
     ready_check = {"status": "Right-side ready"}
 
@@ -32,6 +43,770 @@ def test_right_side_history_status_requires_execution_ready() -> None:
         {"status": "Base building"},
         {"status": "watch"},
     ) == "Base building"
+
+
+def test_compact_global_warnings_groups_one_upstream_outage() -> None:
+    warnings = [
+        "SPY momentum unavailable.",
+        "BTC-USD benchmark history unavailable.",
+        "ES=F premarket snapshot unavailable.",
+        "TWSE monthly revenue unavailable: NameResolutionError(...)",
+        "TPEx dividend data unavailable: NameResolutionError(...)",
+        "Taiwan margin maintenance fallback used from 2026-08-19.",
+    ]
+
+    compacted = _compact_global_warnings(warnings)
+
+    assert compacted[0].startswith("Yahoo Finance 全域快照暫時無法取得（3 項）")
+    assert compacted[1].startswith("台灣官方資料來源暫時無法取得（2 項）")
+    assert compacted[2] == "Taiwan margin maintenance fallback used from 2026-08-19."
+
+
+def test_yahoo_health_failure_skips_live_fetches_and_keeps_one_summary(tmp_path: Path, monkeypatch) -> None:
+    config_path = _write_config(tmp_path)
+    monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
+    monkeypatch.setattr(
+        "stock_daily_research.runner.fetch_market_sentiment",
+        lambda: (_ for _ in ()).throw(AssertionError("Yahoo calls must be skipped")),
+    )
+    monkeypatch.setattr(
+        "stock_daily_research.runner.fetch_yfinance_valuation",
+        lambda _ticker: (_ for _ in ()).throw(AssertionError("Yahoo calls must be skipped")),
+    )
+    monkeypatch.setattr(
+        "stock_daily_research.runner.fetch_nasdaq_us_price_valuation",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("Nasdaq unavailable")),
+    )
+
+    report = run_daily(
+        config_path=config_path,
+        report_date=date(2026, 4, 28),
+        output_dir=tmp_path / "reports",
+        db_path=tmp_path / "stock.sqlite3",
+        fetch_news=False,
+        fetch_valuation=True,
+        fetch_macro=False,
+        fetch_taiwan_data=False,
+    )
+
+    assert any("Yahoo Finance 連線或暫時限流" in warning for warning in report.warnings)
+    assert report.ticker_reports[0].valuation is None
+
+
+def test_yahoo_health_failure_uses_nasdaq_price_fallback(tmp_path: Path, monkeypatch) -> None:
+    config_path = _write_config(tmp_path)
+    monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
+    fallback = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 27),
+        source="Nasdaq 公開歷史日線（美股價格備援）",
+        metrics={
+            "last_close": 101.0,
+            "previous_close": 100.0,
+            "price_history_as_of_date": "2026-04-27",
+        },
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    requested: dict[str, object] = {}
+
+    def fake_fallback(ticker, *, as_of=None):
+        requested["ticker"] = ticker.symbol
+        requested["as_of"] = as_of
+        return fallback
+
+    monkeypatch.setattr(runner, "fetch_nasdaq_us_price_valuation", fake_fallback)
+
+    report = run_daily(
+        config_path=config_path,
+        report_date=date(2026, 4, 28),
+        output_dir=tmp_path / "reports",
+        db_path=tmp_path / "stock.sqlite3",
+        fetch_news=False,
+        fetch_valuation=True,
+        fetch_macro=False,
+        fetch_taiwan_data=False,
+    )
+
+    item = report.ticker_reports[0]
+    assert requested == {"ticker": "NVDA", "as_of": date(2026, 4, 28)}
+    assert item.valuation == fallback
+    assert any("Nasdaq 公開歷史日線" in warning for warning in item.warnings)
+
+
+def test_offline_mode_uses_dated_cache_without_calling_live_providers(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config_path = _write_config(tmp_path)
+    db_path = tmp_path / "stock.sqlite3"
+    cached = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 28),
+        source="yfinance",
+        metrics={
+            "last_close": 101.0,
+            "previous_close": 100.0,
+            "rsi_14": 55.0,
+            "market_cap": 3_000_000_000_000,
+        },
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    with init_db(db_path) as conn:
+        save_valuation(conn, cached)
+
+    monkeypatch.setattr(
+        runner,
+        "_yahoo_finance_available",
+        lambda: (_ for _ in ()).throw(AssertionError("offline mode must skip Yahoo health check")),
+    )
+    monkeypatch.setattr(
+        runner,
+        "fetch_nasdaq_us_price_valuation",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("offline mode must skip Nasdaq")),
+    )
+    for name in (
+        "fetch_market_sentiment",
+        "fetch_market_context",
+        "fetch_overnight_premarket",
+    ):
+        monkeypatch.setattr(
+            runner,
+            name,
+            lambda *_args, _name=name, **_kwargs: (_ for _ in ()).throw(
+                AssertionError(f"offline mode must skip {_name}")
+            ),
+        )
+    monkeypatch.setattr(
+        runner.OfficialMacroCalendarProvider,
+        "fetch",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("offline mode must skip macro fetch")
+        ),
+    )
+
+    report = run_daily(
+        config_path=config_path,
+        report_date=date(2026, 4, 28),
+        output_dir=tmp_path / "reports",
+        db_path=db_path,
+        fetch_news=True,
+        fetch_valuation=True,
+        fetch_macro=True,
+        fetch_taiwan_data=False,
+        offline=True,
+    )
+
+    assert report.ticker_reports[0].valuation is not None
+    assert report.ticker_reports[0].valuation.metrics["last_close"] == 101.0
+    assert any("離線備援模式" in warning for warning in report.warnings)
+
+
+def test_price_only_cache_never_suppresses_a_retry_of_the_live_fallback(tmp_path: Path, monkeypatch) -> None:
+    config_path = _write_config(tmp_path)
+    db_path = tmp_path / "stock.sqlite3"
+    monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
+    cached_price_only = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 27),
+        source=runner.NASDAQ_US_PRICE_SOURCE,
+        metrics={
+            "last_close": 100.0,
+            "technical_history_version": runner.TECHNICAL_HISTORY_VERSION,
+            "analyst_target_median": None,
+            "chart_close_60": [99.0, 100.0],
+        },
+        retrieved_at=datetime.now(timezone.utc),
+    )
+    fresh_price = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 28),
+        source=runner.NASDAQ_US_PRICE_SOURCE,
+        metrics={"last_close": 101.0, "price_history_as_of_date": "2026-04-28"},
+        retrieved_at=datetime.now(timezone.utc),
+    )
+    calls: list[date | None] = []
+
+    def fake_fallback(_ticker, *, as_of=None):
+        calls.append(as_of)
+        return fresh_price
+
+    with init_db(db_path) as conn:
+        save_valuation(conn, cached_price_only)
+    monkeypatch.setattr(runner, "fetch_nasdaq_us_price_valuation", fake_fallback)
+
+    report = run_daily(
+        config_path=config_path,
+        report_date=date(2026, 4, 28),
+        output_dir=tmp_path / "reports",
+        db_path=db_path,
+        fetch_news=False,
+        fetch_valuation=True,
+        fetch_macro=False,
+        fetch_taiwan_data=False,
+    )
+
+    assert calls == [date(2026, 4, 28)]
+    assert report.ticker_reports[0].valuation == fresh_price
+
+
+def test_fetch_one_ticker_merges_live_nasdaq_fundamentals_with_price_fallback(monkeypatch) -> None:
+    ticker = TickerConfig(symbol="NVDA", company_name="NVIDIA")
+    price = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 28),
+        source=runner.NASDAQ_US_PRICE_SOURCE,
+        metrics={"last_close": 200.0, "market_cap": None, "ttm_eps": None, "forward_eps": None},
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    fundamentals = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 28),
+        source=runner.NASDAQ_US_FUNDAMENTALS_SOURCE,
+        metrics={
+            "market_cap": 3_000_000_000_000,
+            "ttm_eps": 5.0,
+            "forward_eps": 10.0,
+            "next_fy_eps": 10.0,
+            "analyst_target_mean": 240.0,
+        },
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(runner, "fetch_nasdaq_us_price_valuation", lambda *_args, **_kwargs: price)
+    monkeypatch.setattr(runner, "fetch_nasdaq_us_fundamentals", lambda *_args, **_kwargs: fundamentals)
+
+    result = _fetch_one_ticker(
+        ticker,
+        news_provider=None,
+        signals=[],
+        fetch_news=False,
+        fetch_valuation=False,
+        fetch_nasdaq_price_fallback=True,
+        fetch_nasdaq_fundamental_fallback=True,
+        price_fallback_as_of=date(2026, 4, 28),
+        lookback_days=3,
+        max_articles=5,
+    )
+
+    assert result.valuation is not None
+    assert result.valuation.metrics["last_close"] == 200.0
+    assert result.valuation.metrics["market_cap"] == 3_000_000_000_000
+    assert result.valuation.metrics["forward_pe"] == 20.0
+    assert result.valuation.metrics["fundamentals_as_of_dates"]["forward_eps"] == "2026-04-28"
+    assert result.valuation.metrics["fundamentals_sources"]["forward_eps"] == runner.NASDAQ_US_FUNDAMENTALS_SOURCE
+    assert any("Nasdaq 公開摘要與 EPS" in warning for warning in result.warnings)
+
+
+def test_fetch_one_ticker_replaces_expired_yahoo_earnings_with_nasdaq(monkeypatch) -> None:
+    from stock_daily_research.models import EarningsDate
+
+    ticker = TickerConfig(symbol="MU", company_name="Micron Technology, Inc.")
+    yahoo_event = EarningsDate(
+        ticker="MU",
+        company_name=ticker.company_name,
+        earnings_date=date(2026, 9, 24),
+        time_of_day="unknown",
+        fiscal_quarter=None,
+        fiscal_year=None,
+        eps_estimate=None,
+        revenue_estimate=None,
+        source="yfinance",
+        source_retrieved_at=datetime(2026, 8, 24, tzinfo=timezone.utc),
+    )
+    nasdaq_event = EarningsDate(
+        ticker="MU",
+        company_name=ticker.company_name,
+        earnings_date=date(2026, 9, 30),
+        time_of_day="after_market",
+        fiscal_quarter="Aug",
+        fiscal_year=2026,
+        eps_estimate=31.24,
+        revenue_estimate=None,
+        source="Nasdaq/Zacks 公開財報日曆（已排程）",
+        source_retrieved_at=datetime(2026, 9, 26, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(runner, "fetch_yfinance_earnings_date", lambda _ticker: yahoo_event)
+    monkeypatch.setattr(runner, "fetch_nasdaq_earnings_date", lambda _ticker: nasdaq_event)
+
+    result = _fetch_one_ticker(
+        ticker,
+        news_provider=None,
+        signals=[],
+        fetch_news=False,
+        fetch_valuation=True,
+        fetch_earnings_calendar=True,
+        price_fallback_as_of=date(2026, 9, 26),
+        cached_valuation=object(),
+        lookback_days=3,
+        max_articles=5,
+    )
+
+    assert result.earnings == nasdaq_event
+    assert any("來源不一致" in warning and "2026-09-30" in warning for warning in result.warnings)
+
+
+def test_fetch_one_ticker_discards_unverified_past_earnings_estimate(monkeypatch) -> None:
+    from stock_daily_research.models import EarningsDate
+
+    ticker = TickerConfig(symbol="MU", company_name="Micron Technology, Inc.")
+    stale_event = EarningsDate(
+        ticker="MU",
+        company_name=ticker.company_name,
+        earnings_date=date(2026, 9, 24),
+        time_of_day="unknown",
+        fiscal_quarter=None,
+        fiscal_year=None,
+        eps_estimate=None,
+        revenue_estimate=None,
+        source="yfinance",
+        source_retrieved_at=datetime(2026, 8, 24, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(runner, "fetch_yfinance_earnings_date", lambda _ticker: stale_event)
+    monkeypatch.setattr(
+        runner,
+        "fetch_nasdaq_earnings_date",
+        lambda _ticker: (_ for _ in ()).throw(RuntimeError("temporary failure")),
+    )
+
+    result = _fetch_one_ticker(
+        ticker,
+        news_provider=None,
+        signals=[],
+        fetch_news=False,
+        fetch_valuation=True,
+        fetch_earnings_calendar=True,
+        price_fallback_as_of=date(2026, 9, 26),
+        cached_valuation=object(),
+        lookback_days=3,
+        max_articles=5,
+    )
+
+    assert result.earnings is None
+    assert any("未取得公布證據" in warning for warning in result.warnings)
+
+
+def test_earnings_fallback_never_turns_expired_schedule_into_reported_event(tmp_path: Path) -> None:
+    from stock_daily_research.models import EarningsDate
+
+    ticker = TickerConfig(symbol="MU", company_name="Micron Technology, Inc.")
+    stale_event = EarningsDate(
+        ticker="MU",
+        company_name=ticker.company_name,
+        earnings_date=date(2026, 9, 24),
+        time_of_day="unknown",
+        fiscal_quarter=None,
+        fiscal_year=None,
+        eps_estimate=None,
+        revenue_estimate=None,
+        source="yfinance",
+        source_retrieved_at=datetime(2026, 8, 24, tzinfo=timezone.utc),
+    )
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=None, earnings=stale_event)
+
+    with init_db(tmp_path / "stock.sqlite3") as conn:
+        result = _apply_earnings_fallbacks(conn, [item], date(2026, 9, 26))[0]
+
+    assert result.earnings is None
+    assert any("不標示為已公布" in warning for warning in result.warnings)
+
+
+def test_retry_missing_us_fundamentals_retries_only_incomplete_company_rows(monkeypatch) -> None:
+    ticker = TickerConfig(symbol="NVDA", company_name="NVIDIA")
+    price = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 28),
+        source=runner.NASDAQ_US_PRICE_SOURCE,
+        metrics={"last_close": 200.0, "market_cap": None, "ttm_eps": None, "forward_eps": None},
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    fundamentals = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 28),
+        source=runner.NASDAQ_US_FUNDAMENTALS_SOURCE,
+        metrics={"market_cap": 3_000_000_000_000, "ttm_eps": 5.0, "forward_eps": 10.0},
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    calls: list[str] = []
+
+    def fake_fundamentals(ticker):
+        calls.append(ticker.symbol)
+        return fundamentals
+
+    monkeypatch.setattr(runner, "fetch_nasdaq_us_fundamentals", fake_fundamentals)
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=price, earnings=None)
+    result = _retry_missing_us_fundamentals([item], max_workers=6)[0]
+
+    assert calls == ["NVDA"]
+    assert result.valuation is not None
+    assert result.valuation.metrics["forward_pe"] == 20.0
+    assert any("重試成功" in warning for warning in result.warnings)
+
+
+def test_fetch_one_ticker_uses_coinbase_for_crypto_when_yahoo_is_unavailable(monkeypatch) -> None:
+    ticker = TickerConfig(
+        symbol="BTC-USD",
+        company_name="Bitcoin",
+        market="crypto",
+        has_fundamentals=False,
+    )
+    fallback = ValuationSnapshot(
+        ticker="BTC-USD",
+        as_of_date=date(2026, 4, 28),
+        source="Coinbase Exchange 公開日 K 線（加密資產價格備援）",
+        metrics={"last_close": 100_000.0, "previous_close": 99_000.0},
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    requested: dict[str, object] = {}
+
+    def fake_fallback(ticker, *, as_of=None):
+        requested["ticker"] = ticker.symbol
+        requested["as_of"] = as_of
+        return fallback
+
+    monkeypatch.setattr(runner, "fetch_coinbase_crypto_price_valuation", fake_fallback)
+    result = _fetch_one_ticker(
+        ticker,
+        news_provider=None,
+        signals=[],
+        fetch_news=False,
+        fetch_valuation=False,
+        fetch_coinbase_crypto_price_fallback=True,
+        price_fallback_as_of=date(2026, 4, 28),
+        lookback_days=3,
+        max_articles=5,
+    )
+
+    assert requested == {"ticker": "BTC-USD", "as_of": date(2026, 4, 28)}
+    assert result.valuation is fallback
+    assert any("Coinbase Exchange 公開日 K 線" in warning for warning in result.warnings)
+
+
+def test_taiwan_official_close_fallback_does_not_invent_technical_or_eps_data() -> None:
+    ticker = TickerConfig(
+        symbol="2330.TW",
+        company_name="台積電",
+        market="twse",
+        currency="TWD",
+    )
+    retrieved_at = datetime(2026, 4, 28, tzinfo=timezone.utc)
+    official_row = TaiwanMarketStockSnapshot(
+        as_of_date=date(2026, 4, 28),
+        market="twse",
+        symbol="2330.TW",
+        company_name="台積電",
+        industry_code="24",
+        industry_name="半導體業",
+        close=1000.0,
+        change_pct=1.0,
+        trading_shares=10_000_000.0,
+        turnover_twd=10_000_000_000.0,
+        foreign_net_shares=None,
+        investment_trust_net_shares=None,
+        dealer_net_shares=None,
+        institutional_net_shares=None,
+        source="TWSE MI_INDEX",
+        retrieved_at=retrieved_at,
+    )
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=None, earnings=None)
+
+    result = _apply_taiwan_official_price_fallbacks(
+        [item], [official_row], date(2026, 4, 28)
+    )[0]
+
+    assert result.valuation is not None
+    assert result.valuation.metrics["last_close"] == 1000.0
+    assert result.valuation.metrics["previous_close"] == pytest.approx(990.09901)
+    assert result.valuation.metrics["rsi_14"] is None
+    assert result.valuation.metrics["ttm_eps"] is None
+    assert result.valuation.metrics["price_history_as_of_date"] == "2026-04-28"
+    assert result.valuation.source == runner.TAIWAN_OFFICIAL_PRICE_SOURCE
+    assert any("TWSE/TPEx 官方收盤資料" in warning for warning in result.warnings)
+
+
+def test_taiwan_official_close_fallback_derives_rsi_from_history() -> None:
+    ticker = TickerConfig(
+        symbol="2330.TW",
+        company_name="台積電",
+        market="twse",
+        currency="TWD",
+    )
+    retrieved_at = datetime(2026, 4, 28, tzinfo=timezone.utc)
+    official_rows = [
+        TaiwanMarketStockSnapshot(
+            as_of_date=date(2026, 4, 28) - timedelta(days=offset),
+            market="twse",
+            symbol="2330.TW",
+            company_name="台積電",
+            industry_code="24",
+            industry_name="半導體業",
+            close=900.0 + offset * 2.0,
+            change_pct=0.5,
+            trading_shares=10_000_000.0,
+            turnover_twd=10_000_000_000.0,
+            foreign_net_shares=None,
+            investment_trust_net_shares=None,
+            dealer_net_shares=None,
+            institutional_net_shares=None,
+            source="TWSE MI_INDEX",
+            retrieved_at=retrieved_at,
+        )
+        for offset in range(16)
+    ]
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=None, earnings=None)
+
+    result = _apply_taiwan_official_price_fallbacks(
+        [item], official_rows, date(2026, 4, 28)
+    )[0]
+
+    assert result.valuation is not None
+    assert result.valuation.metrics["rsi_14"] is not None
+    assert result.valuation.metrics["price_history_sessions"] == 16
+    assert result.valuation.metrics["chart_close_60"]
+    assert result.valuation.metrics["ttm_eps"] is None
+
+
+def test_taiwan_official_valuation_derives_market_cap_and_ttm_eps_only() -> None:
+    ticker = TickerConfig(symbol="2330.TW", company_name="台積電", market="twse")
+    price = ValuationSnapshot(
+        ticker=ticker.symbol,
+        as_of_date=date(2026, 9, 24),
+        source=runner.YAHOO_CHART_PRICE_SOURCE,
+        metrics={"last_close": 1000.0, "rsi_14": 55.0},
+        retrieved_at=datetime(2026, 9, 26, tzinfo=timezone.utc),
+    )
+    official = ValuationSnapshot(
+        ticker=ticker.symbol,
+        as_of_date=date(2026, 9, 24),
+        source="TWSE 官方本益比／公司資料",
+        metrics={
+            "trailing_pe": 20.0,
+            "price_to_book": 6.0,
+            "reported_issued_shares": 25_000_000_000,
+        },
+        retrieved_at=datetime(2026, 9, 26, tzinfo=timezone.utc),
+    )
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=price, earnings=None)
+
+    result = _apply_taiwan_official_valuations([item], {ticker.symbol: official})[0]
+
+    assert result.valuation.metrics["market_cap"] == 25_000_000_000_000
+    assert result.valuation.metrics["ttm_eps"] == 50.0
+    assert result.valuation.metrics["trailing_pe"] == 20.0
+    assert result.valuation.metrics.get("forward_pe") is None
+    assert result.valuation.metrics["fundamentals_sources"]["market_cap"] == official.source
+
+
+def test_report_integrity_blocks_market_wide_missing_technicals() -> None:
+    items = []
+    for index in range(10):
+        ticker = TickerConfig(
+            symbol=f"23{index:02d}.TW",
+            company_name=f"台股 {index}",
+            market="twse",
+        )
+        valuation = ValuationSnapshot(
+            ticker=ticker.symbol,
+            as_of_date=date(2026, 9, 24),
+            source=runner.TAIWAN_OFFICIAL_PRICE_SOURCE,
+            metrics={
+                "last_close": 100.0,
+                "price_history_as_of_date": "2026-09-24",
+                "rsi_14": None,
+                "market_cap": 1_000_000_000.0,
+            },
+            retrieved_at=datetime(2026, 9, 26, tzinfo=timezone.utc),
+        )
+        items.append(TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=valuation, earnings=None))
+
+    warnings, blockers = _report_integrity_findings(items, date(2026, 9, 26))
+
+    assert any("價格 10/10" in warning and "RSI 0/10" in warning for warning in warnings)
+    assert blockers == ["台股 RSI 覆蓋率僅 0%"]
+
+
+def test_report_integrity_keeps_price_report_when_fundamentals_are_unavailable() -> None:
+    items = []
+    for index in range(10):
+        ticker = TickerConfig(
+            symbol=f"24{index:02d}.TW",
+            company_name=f"台股 {index}",
+            market="twse",
+        )
+        valuation = ValuationSnapshot(
+            ticker=ticker.symbol,
+            as_of_date=date(2026, 9, 24),
+            source=runner.TAIWAN_OFFICIAL_PRICE_SOURCE,
+            metrics={
+                "last_close": 100.0,
+                "price_history_as_of_date": "2026-09-24",
+                "rsi_14": 55.0,
+                "market_cap": None,
+            },
+            retrieved_at=datetime(2026, 9, 26, tzinfo=timezone.utc),
+        )
+        items.append(TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=valuation, earnings=None))
+
+    warnings, blockers = _report_integrity_findings(items, date(2026, 9, 26))
+
+    assert blockers == []
+    assert any("公司市值覆蓋率僅 0%" in warning and "保留 N/A" in warning for warning in warnings)
+
+
+def test_fundamental_fallback_keeps_fresh_nasdaq_price_and_dates_cached_fields(tmp_path: Path) -> None:
+    ticker = TickerConfig(symbol="NVDA", company_name="NVIDIA")
+    fresh_price = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 27),
+        source=runner.NASDAQ_US_PRICE_SOURCE,
+        metrics={
+            "last_close": 202.0,
+            "previous_close": 200.0,
+            "rsi_14": 62.0,
+            "market_cap": None,
+            "ttm_eps": None,
+            "forward_eps": None,
+            "forward_pe": None,
+            "analyst_target_median": None,
+        },
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    cached_fundamentals = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 20),
+        source="yfinance",
+        metrics={
+            "last_close": 190.0,
+            "market_cap": 2_900_000_000_000,
+            "ttm_eps": 5.0,
+            "forward_eps": 10.0,
+            "forward_pe": 19.0,
+            "analyst_target_median": 240.0,
+        },
+        retrieved_at=datetime(2026, 4, 20, tzinfo=timezone.utc),
+    )
+    item = TickerReport(
+        ticker=ticker,
+        articles=[],
+        x_signals=[],
+        valuation=fresh_price,
+        earnings=None,
+        warnings=["Yahoo Finance 不可用；已改用 Nasdaq 公開歷史日線補足美股價格。"],
+    )
+
+    with init_db(tmp_path / "stock.sqlite3") as conn:
+        save_valuation(conn, cached_fundamentals)
+        result = _apply_fundamental_fallbacks(conn, [item], date(2026, 4, 28))[0]
+
+    assert result.valuation is not None
+    metrics = result.valuation.metrics
+    assert metrics["last_close"] == 202.0
+    assert metrics["previous_close"] == 200.0
+    assert metrics["rsi_14"] == 62.0
+    assert metrics["market_cap"] == 2_900_000_000_000
+    assert metrics["forward_eps"] == 10.0
+    assert metrics["forward_pe"] == 20.2
+    assert metrics["analyst_target_median"] == 240.0
+    assert metrics["fundamentals_as_of_dates"]["market_cap"] == "2026-04-20"
+    assert metrics["fundamentals_sources"]["market_cap"] == "yfinance"
+    assert any("Fundamental fallback used" in warning for warning in result.warnings)
+
+
+def test_fundamental_fallback_rejects_old_cached_fields(tmp_path: Path) -> None:
+    ticker = TickerConfig(symbol="NVDA", company_name="NVIDIA")
+    fresh_price = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 27),
+        source=runner.NASDAQ_US_PRICE_SOURCE,
+        metrics={"last_close": 202.0, "market_cap": None},
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    old = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 2, 1),
+        source="yfinance",
+        metrics={"market_cap": 2_000_000_000_000},
+        retrieved_at=datetime(2026, 2, 1, tzinfo=timezone.utc),
+    )
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=fresh_price, earnings=None)
+
+    with init_db(tmp_path / "stock.sqlite3") as conn:
+        save_valuation(conn, old)
+        result = _apply_fundamental_fallbacks(conn, [item], date(2026, 4, 28))[0]
+
+    assert result.valuation is not None
+    assert result.valuation.metrics["market_cap"] is None
+    assert "fundamentals_as_of_dates" not in result.valuation.metrics
+
+
+def test_fundamental_fallback_expires_old_forward_estimates_before_reported_basics(tmp_path: Path) -> None:
+    ticker = TickerConfig(symbol="NVDA", company_name="NVIDIA")
+    fresh_price = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 28),
+        source=runner.NASDAQ_US_PRICE_SOURCE,
+        metrics={"last_close": 202.0, "market_cap": None, "forward_eps": None},
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    cached = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 1),
+        source="yfinance",
+        metrics={"market_cap": 2_000_000_000_000, "forward_eps": 10.0},
+        retrieved_at=datetime(2026, 4, 1, tzinfo=timezone.utc),
+    )
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=fresh_price, earnings=None)
+
+    with init_db(tmp_path / "stock.sqlite3") as conn:
+        save_valuation(conn, cached)
+        result = _apply_fundamental_fallbacks(conn, [item], date(2026, 4, 28))[0]
+
+    assert result.valuation is not None
+    assert result.valuation.metrics["market_cap"] == 2_000_000_000_000
+    assert result.valuation.metrics["forward_eps"] is None
+
+
+def test_fundamental_fallback_merges_dated_cache_with_taiwan_official_price(tmp_path: Path) -> None:
+    ticker = TickerConfig(
+        symbol="2330.TW",
+        company_name="台積電",
+        market="twse",
+        currency="TWD",
+    )
+    official_price = ValuationSnapshot(
+        ticker=ticker.symbol,
+        as_of_date=date(2026, 4, 28),
+        source=runner.TAIWAN_OFFICIAL_PRICE_SOURCE,
+        metrics={"last_close": 1000.0, "market_cap": None, "ttm_eps": None, "forward_eps": None},
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+    cached = ValuationSnapshot(
+        ticker=ticker.symbol,
+        as_of_date=date(2026, 4, 20),
+        source="yfinance",
+        metrics={"market_cap": 25_000_000_000_000, "ttm_eps": 30.0, "forward_eps": 100.0},
+        retrieved_at=datetime(2026, 4, 20, tzinfo=timezone.utc),
+    )
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=official_price, earnings=None)
+
+    with init_db(tmp_path / "stock.sqlite3") as conn:
+        save_valuation(conn, cached)
+        result = _apply_fundamental_fallbacks(conn, [item], date(2026, 4, 28))[0]
+
+    assert result.valuation is not None
+    assert result.valuation.metrics["last_close"] == 1000.0
+    assert result.valuation.metrics["market_cap"] == 25_000_000_000_000
+    assert result.valuation.metrics["forward_pe"] == 10.0
+    assert result.valuation.metrics["fundamentals_as_of_dates"]["forward_eps"] == "2026-04-20"
+
+
+def test_yahoo_health_check_rejects_rate_limited_response(monkeypatch) -> None:
+    monkeypatch.setattr(runner.socket, "getaddrinfo", lambda *_args, **_kwargs: [(None, None, None, None, None)])
+    monkeypatch.setattr(
+        runner.requests,
+        "get",
+        lambda *_args, **_kwargs: type("Response", (), {"status_code": 429})(),
+    )
+
+    assert _ORIGINAL_YAHOO_HEALTH_CHECK() is False
 
 def _sentiment() -> MarketSentiment:
     return MarketSentiment(
@@ -178,12 +953,16 @@ def test_run_daily_records_valuation_failure_as_warning(tmp_path: Path, monkeypa
     def boom_valuation(_ticker):
         raise RuntimeError("yfinance offline")
 
+    earnings_calls: list[str] = []
+
     def boom_earnings(_ticker):
+        earnings_calls.append(_ticker.symbol)
         raise RuntimeError("no earnings")
 
     monkeypatch.setattr("stock_daily_research.runner.fetch_yfinance_valuation", boom_valuation)
     monkeypatch.setattr("stock_daily_research.runner.fetch_yfinance_earnings_date", boom_earnings)
     monkeypatch.setattr("stock_daily_research.runner.fetch_market_sentiment", _sentiment)
+    monkeypatch.setattr("stock_daily_research.runner.fetch_market_context", _market_context)
     monkeypatch.setattr("stock_daily_research.runner.fetch_overnight_premarket", lambda *_args, **_kwargs: _premarket())
 
     report = run_daily(
@@ -197,8 +976,11 @@ def test_run_daily_records_valuation_failure_as_warning(tmp_path: Path, monkeypa
     )
 
     warnings = report.ticker_reports[0].warnings
-    assert any("Valuation fetch failed" in w for w in warnings)
-    assert any("Earnings date fetch failed" in w for w in warnings)
+    assert any("估值資料取得失敗" in w for w in warnings)
+    # A historical regeneration must not call today's earnings calendar and
+    # backfill future knowledge into the old report date.
+    assert earnings_calls == []
+    assert not any("財報日期暫時無法取得" in w for w in warnings)
 
 
 def test_run_daily_uses_last_good_valuation_when_current_fetch_is_empty(tmp_path: Path, monkeypatch) -> None:
@@ -239,6 +1021,7 @@ def test_run_daily_uses_last_good_valuation_when_current_fetch_is_empty(tmp_path
     monkeypatch.setattr("stock_daily_research.runner.fetch_yfinance_valuation", empty_valuation)
     monkeypatch.setattr("stock_daily_research.runner.fetch_yfinance_earnings_date", lambda _ticker: None)
     monkeypatch.setattr("stock_daily_research.runner.fetch_market_sentiment", _sentiment)
+    monkeypatch.setattr("stock_daily_research.runner.fetch_market_context", _market_context)
     monkeypatch.setattr("stock_daily_research.runner.fetch_overnight_premarket", lambda *_args, **_kwargs: _premarket())
 
     report = run_daily(
@@ -256,6 +1039,56 @@ def test_run_daily_uses_last_good_valuation_when_current_fetch_is_empty(tmp_path
     assert ticker_report.valuation.as_of_date == date(2026, 4, 27)
     assert ticker_report.valuation.metrics["market_cap"] == 123_000_000
     assert any("Valuation fallback used" in warning for warning in ticker_report.warnings)
+
+
+def test_run_daily_rejects_stale_price_fallback_after_provider_outage(tmp_path: Path, monkeypatch) -> None:
+    config_path = _write_config(tmp_path)
+    db_path = tmp_path / "stock.sqlite3"
+    stale = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 20),
+        source="yfinance",
+        metrics={"last_close": 100.0, "price_history_as_of_date": "2026-04-20"},
+        retrieved_at=datetime(2026, 4, 20, 8, 0, tzinfo=timezone.utc),
+    )
+    with init_db(db_path) as conn:
+        save_report(
+            conn,
+            DailyReport(
+                report_date=date(2026, 4, 20),
+                generated_at=datetime(2026, 4, 20, 8, 0, tzinfo=timezone.utc),
+                ticker_reports=[
+                    TickerReport(
+                        ticker=TickerConfig(symbol="NVDA", company_name="NVIDIA Corporation"),
+                        articles=[],
+                        x_signals=[],
+                        valuation=stale,
+                        earnings=None,
+                    )
+                ],
+            ),
+        )
+
+    monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
+    monkeypatch.setattr(
+        runner,
+        "fetch_nasdaq_us_price_valuation",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("Nasdaq unavailable")),
+    )
+    report = run_daily(
+        config_path=config_path,
+        report_date=date(2026, 4, 28),
+        output_dir=tmp_path / "reports",
+        db_path=db_path,
+        fetch_news=False,
+        fetch_valuation=True,
+        fetch_macro=False,
+        fetch_taiwan_data=False,
+    )
+
+    item = report.ticker_reports[0]
+    assert item.valuation is None
+    assert any("估值備援資料已過期" in warning for warning in item.warnings)
 
 
 def test_run_daily_derives_revenue_revisions_from_valuation_history(tmp_path: Path, monkeypatch) -> None:
@@ -401,7 +1234,7 @@ def test_valuation_all_retries_exhausted_produces_warning(tmp_path: Path, monkey
     )
 
     warnings_text = " ".join(report.ticker_reports[0].warnings)
-    assert "failed after 4 attempts" in warnings_text
+    assert "估值資料取得失敗" in warnings_text
 
 
 def test_fetch_one_ticker_skips_earnings_fetch_for_crypto(monkeypatch) -> None:

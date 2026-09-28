@@ -121,20 +121,35 @@ Outputs:
 
 ## Right-Side Backtest
 
-Run all three markets over the default three-year period:
+### 第一次使用
+
+在專案目錄開啟 PowerShell，直接執行以下指令。第一次會下載三個市場最近三年的日線行情並寫入 SQLite 快取，請勿加上 `--offline`：
 
 ```powershell
 python run_backtest.py
 ```
 
-Choose a period, market, or watchlist subset:
+完成後，終端會顯示 `HTML 報表` 的完整路徑。直接雙擊該 `.html` 檔案即可查看；報表通常位於 `reports/backtests/YYYY/MM/`。
+
+若顯示缺少 `scipy`，先安裝專案依賴後再重跑：
+
+```powershell
+python -m pip install -e .
+python run_backtest.py
+```
+
+### 指定市場或標的
+
+可指定期間、市場或觀察清單中的部分標的：
 
 ```powershell
 python run_backtest.py --start 2024-01-01 --end 2026-08-08 --market taiwan
 python run_backtest.py --market us --symbols NVDA MSFT AMZN
 ```
 
-Reuse only the persisted SQLite OHLCV cache:
+### 之後使用離線快取
+
+至少成功執行過一次一般回測後，才可使用 `--offline`。此模式不連網，只重用 SQLite 內已有的 OHLCV：
 
 ```powershell
 python run_backtest.py --offline

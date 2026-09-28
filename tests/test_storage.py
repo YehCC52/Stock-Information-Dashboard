@@ -31,6 +31,7 @@ from stock_daily_research.storage import (
     load_latest_taiwan_market_pulse,
     load_latest_taiwan_market_stocks,
     load_fresh_valuation_snapshot,
+    load_latest_valuation_metrics,
     load_latest_taiwan_market_overview,
     load_latest_taiwan_futures_positions,
     load_latest_taiwan_institutional_market,
@@ -42,6 +43,7 @@ from stock_daily_research.storage import (
     save_report,
     save_report_run,
     save_taiwan_market_overview,
+    save_valuation,
 )
 
 
@@ -320,6 +322,38 @@ def test_load_latest_valuation_snapshot_returns_good_values(tmp_path: Path) -> N
     assert loaded.as_of_date == date(2026, 4, 27)
     assert loaded.metrics["market_cap"] == 100_000_000
     assert loaded.metrics["trailing_pe"] == 25.5
+
+
+def test_load_latest_valuation_metrics_uses_a_separate_latest_value_per_field(tmp_path: Path) -> None:
+    db_path = tmp_path / "stock.sqlite3"
+    old = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 20),
+        source="yfinance",
+        metrics={"market_cap": 100_000_000, "forward_eps": 5.0},
+        retrieved_at=datetime(2026, 4, 20, tzinfo=timezone.utc),
+    )
+    newer_partial = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 24),
+        source="yfinance",
+        metrics={"market_cap": None, "forward_eps": 6.0},
+        retrieved_at=datetime(2026, 4, 24, tzinfo=timezone.utc),
+    )
+
+    with init_db(db_path) as conn:
+        save_valuation(conn, old)
+        save_valuation(conn, newer_partial)
+        loaded = load_latest_valuation_metrics(
+            conn,
+            "NVDA",
+            metric_names=("market_cap", "forward_eps"),
+            before_or_on=date(2026, 4, 28),
+            after_or_on=date(2026, 4, 1),
+        )
+
+    assert loaded["market_cap"] == (100_000_000, date(2026, 4, 20), "yfinance")
+    assert loaded["forward_eps"] == (6.0, date(2026, 4, 24), "yfinance")
 
 
 def test_research_state_export_import_roundtrip(tmp_path: Path) -> None:
@@ -756,13 +790,12 @@ def test_load_next_earnings_date_prefers_upcoming(tmp_path: Path) -> None:
     assert result.earnings_date == date(2026, 9, 4)
 
 
-def test_load_next_earnings_date_falls_back_to_past(tmp_path: Path) -> None:
+def test_load_next_earnings_date_never_treats_past_schedule_as_reported(tmp_path: Path) -> None:
     db_path = tmp_path / "stock.sqlite3"
     with init_db(db_path) as conn:
         save_report(conn, _wrap("AVGO", earnings=_earnings_on("AVGO", date(2026, 6, 4))))
         result = load_next_earnings_date(conn, "AVGO", on_or_after=date(2026, 6, 8))
-    assert result is not None
-    assert result.earnings_date == date(2026, 6, 4)
+    assert result is None
 
 
 def test_load_next_earnings_date_none_when_empty(tmp_path: Path) -> None:

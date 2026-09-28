@@ -8,7 +8,7 @@ from typing import Any
 import yfinance as yf
 
 from .models import PremarketMove, PremarketSnapshot, TickerConfig
-from .valuation import YF_HISTORY_TIMEOUT, _series_floats
+from .valuation import YF_HISTORY_TIMEOUT, _series_floats, yfinance_request_gate
 
 
 BENCHMARK_SYMBOLS: tuple[tuple[str, str], ...] = (
@@ -78,6 +78,11 @@ def fetch_overnight_premarket(
 
 
 def _fetch_move(symbol: str, name: str) -> PremarketMove | None:
+    with yfinance_request_gate():
+        return _fetch_move_unthrottled(symbol, name)
+
+
+def _fetch_move_unthrottled(symbol: str, name: str) -> PremarketMove | None:
     ticker = yf.Ticker(symbol)
     try:
         info = ticker.get_info()

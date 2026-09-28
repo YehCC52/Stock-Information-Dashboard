@@ -1,6 +1,8 @@
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
+import pytest
+
 from stock_daily_research.models import (
     DailyReport,
     EconomicEvent,
@@ -58,6 +60,7 @@ from stock_daily_research.report import (
     render_html_report,
     render_markdown_report,
     rsi_class,
+    valuation_pe_display,
     rsi_label,
     rule_alerts,
     sector_leadership,
@@ -80,6 +83,7 @@ from stock_daily_research.report import (
     portfolio_impact_summary,
     portfolio_brief,
     report_output_dir,
+    validate_report_paths,
 )
 
 
@@ -128,6 +132,7 @@ def test_render_html_report_includes_visual_sections() -> None:
     assert "FOMC 利率決策" in output
     assert "估值快照" in output
     assert "EPS（TTM→FY1）" in output
+
     assert "4.20 → 5.10" in output
     assert "預估 +21.40%" in output
     assert "TTM EPS" in output
@@ -153,6 +158,15 @@ def test_render_html_report_includes_visual_sections() -> None:
     assert "事件前暫停" in output
     assert "避免追高" in output
     assert "window.claude.complete" in output
+
+
+def test_render_html_report_embeds_local_api_credential_only_when_supplied() -> None:
+    token = "local_api_token_0123456789abcdefghijklmnopqrstuv"
+
+    output = render_html_report(_sample_report(), local_api_token=token)
+
+    assert f'var localApiToken = "{token}";' in output
+    assert '"X-Stock-Daily-Token": localApiToken' in output
 
 
 def test_render_html_report_shows_forward_eps_and_attributed_targets() -> None:
@@ -220,6 +234,16 @@ def test_write_report_outputs_markdown_and_html(tmp_path) -> None:
     assert paths.markdown.read_bytes()[:3] != b"\xef\xbb\xbf"
     assert not paths.html.read_text(encoding="utf-8").startswith(chr(0xfeff))
     assert not paths.markdown.read_text(encoding="utf-8").startswith(chr(0xfeff))
+    validate_report_paths(paths, date(2026, 4, 28))
+    assert not list(paths.html.parent.glob("*.tmp"))
+
+
+def test_validate_report_paths_rejects_truncated_html(tmp_path) -> None:
+    paths = write_report(_sample_report(), tmp_path)
+    paths.html.write_text("<!doctype html><html>", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="HTML 結構不完整"):
+        validate_report_paths(paths, date(2026, 4, 28))
 
 
 def test_sort_by_market_cap_orders_largest_first_then_unknowns() -> None:
@@ -1899,6 +1923,29 @@ def test_eps_outlook_shows_growth_and_handles_negative_base() -> None:
     assert turnaround["growth"] is None
 
 
+def test_valuation_pe_display_labels_ttm_fallback_without_calling_it_forward() -> None:
+    ticker = TickerConfig(symbol="2330.TW", company_name="台積電", market="twse")
+    valuation = ValuationSnapshot(
+        ticker=ticker.symbol,
+        as_of_date=date(2026, 9, 24),
+        source="Yahoo Finance Chart 公開日線（價格與技術備援）",
+        metrics={
+            "trailing_pe": 21.5,
+            "forward_pe": None,
+            "fundamentals_as_of_dates": {"trailing_pe": "2026-09-24"},
+            "fundamentals_sources": {"trailing_pe": "TWSE 官方本益比／公司資料"},
+        },
+        retrieved_at=datetime(2026, 9, 26, tzinfo=timezone.utc),
+    )
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=valuation, earnings=None)
+
+    display = valuation_pe_display(item, date(2026, 9, 26))
+
+    assert display["value"] == 21.5
+    assert display["basis"] == "TTM"
+    assert "TWSE 官方" in display["title"]
+
+
 def test_analyst_consensus_prefers_median_and_marks_old_snapshots() -> None:
     item = TickerReport(
         ticker=TickerConfig(symbol="NVDA", company_name="NVIDIA"),
@@ -1930,6 +1977,69 @@ def test_analyst_consensus_prefers_median_and_marks_old_snapshots() -> None:
     assert view["range_label"] == "USD 170.00–300.00"
     assert view["opinion_count"] == 48
     assert view["stale"] is True
+
+
+def test_analyst_consensus_uses_the_cached_field_date_when_price_is_fresh() -> None:
+    item = TickerReport(
+        ticker=TickerConfig(symbol="NVDA", company_name="NVIDIA"),
+        articles=[],
+        x_signals=[],
+        earnings=None,
+        valuation=ValuationSnapshot(
+            ticker="NVDA",
+            as_of_date=date(2026, 4, 27),
+            source="Nasdaq 公開歷史日線（美股價格備援）",
+            metrics={
+                "last_close": 200.0,
+                "analyst_target_median": 240.0,
+                "fundamentals_as_of_dates": {"analyst_target_median": "2026-04-10"},
+                "fundamentals_sources": {"analyst_target_median": "yfinance"},
+            },
+            retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+        ),
+    )
+
+    view = analyst_consensus(item, date(2026, 4, 28))
+
+    assert view["as_of_label"] == "2026-04-10"
+    assert view["stale"] is True
+    assert "Yahoo Finance" in view["title"]
+
+
+def test_analyst_consensus_prefers_a_fresh_fallback_target_over_an_old_cached_median() -> None:
+    item = TickerReport(
+        ticker=TickerConfig(symbol="MSTR", company_name="Strategy Inc."),
+        articles=[],
+        x_signals=[],
+        earnings=None,
+        valuation=ValuationSnapshot(
+            ticker="MSTR",
+            as_of_date=date(2026, 4, 28),
+            source="Nasdaq 公開歷史日線（美股價格備援）",
+            metrics={
+                "last_close": 200.0,
+                "analyst_target_mean": 210.0,
+                "analyst_target_median": 240.0,
+                "fundamentals_as_of_dates": {
+                    "analyst_target_mean": "2026-04-28",
+                    "analyst_target_median": "2026-04-10",
+                },
+                "fundamentals_sources": {
+                    "analyst_target_mean": "Nasdaq 公開摘要與 EPS（美股基本面備援）",
+                    "analyst_target_median": "yfinance",
+                },
+            },
+            retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+        ),
+    )
+
+    view = analyst_consensus(item, date(2026, 4, 28))
+
+    assert view["target"] == 210.0
+    assert view["reference_kind"] == "平均"
+    assert view["as_of_label"] == "2026-04-28"
+    assert view["source_label"].endswith("一年目標價")
+    assert "一年目標價" in view["title"]
 
 
 def test_named_analyst_targets_require_attribution_and_matching_currency() -> None:
@@ -5012,3 +5122,20 @@ def test_taiwan_market_pulse_view_uses_whole_market_history_and_stays_scoped() -
     us_only = replace(report, ticker_reports=[us])
     assert taiwan_market_pulse_view(us_only)["visible"] is False
     assert 'id="taiwan-market-context"' not in render_html_report(us_only)
+
+
+def test_global_warnings_show_a_compact_preview_with_remaining_details() -> None:
+    report = DailyReport(
+        report_date=date(2026, 8, 25),
+        generated_at=datetime(2026, 8, 25, 8, 0, tzinfo=timezone.utc),
+        ticker_reports=[],
+        warnings=["警示一", "警示二", "警示三", "警示四"],
+    )
+
+    html = render_html_report(report)
+    warning_section = html.split('<section id="global-warnings"', 1)[1].split("</section>", 1)[0]
+
+    assert "全域警示 <span class=\"count\">(4)</span>" in warning_section
+    assert "查看其餘 2 項系統警示" in warning_section
+    assert "<details" in warning_section
+    assert warning_section.count("<li>") == 4

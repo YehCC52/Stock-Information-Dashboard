@@ -1,11 +1,13 @@
-"""Simple HTTP API server for saving research state from daily report."""
+"""Local HTTP API server for saving research state from a generated report."""
 
+import hmac
 import json
 import sys
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .local_auth import get_or_create_local_api_token
 from .storage import init_db, import_research_state_payload
 
 # Relative default kept as the documented DB location. Resolved against the
@@ -38,6 +40,10 @@ def _origin_allowed(origin: str | None) -> bool:
     - localhost / 127.0.0.1 (any port): locally served report -> allow.
     - Anything else (a remote website doing a drive-by POST) -> deny.
 
+    Every accepted request must also carry the report's local API token. This
+    permits the expected ``file://`` report while preventing an arbitrary
+    local HTML file from writing to the database.
+
     Matches on the parsed hostname, not a string prefix, so lookalikes such as
     "http://localhost.evil.com" are correctly rejected.
     """
@@ -45,6 +51,28 @@ def _origin_allowed(origin: str | None) -> bool:
         return True
     parsed = urlparse(origin)
     return parsed.scheme in ("http", "https") and parsed.hostname in _ALLOWED_ORIGIN_HOSTS
+
+
+def _parse_content_length(raw_content_length: str | None) -> int:
+    """Validate Content-Length before reading any request body."""
+    if raw_content_length is None:
+        raise ValueError("Missing Content-Length")
+    try:
+        content_length = int(raw_content_length)
+    except ValueError as exc:
+        raise ValueError("Invalid Content-Length") from exc
+    if content_length <= 0:
+        raise ValueError("Content-Length must be positive")
+    if content_length > MAX_CONTENT_LENGTH:
+        raise OverflowError("Request body too large")
+    return content_length
+
+
+def _local_token_allowed(candidate: str | None) -> bool:
+    """Compare the local credential without leaking match timing."""
+    if not candidate:
+        return False
+    return hmac.compare_digest(candidate, get_or_create_local_api_token())
 
 
 def normalize_research_state_payload(data: dict) -> dict:
@@ -70,6 +98,14 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
             return origin
         return "null"
 
+    def end_headers(self) -> None:
+        """Apply response headers appropriate for a state-changing local API."""
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
     def do_POST(self):
         """Handle POST requests to save research state."""
         parsed_path = urlparse(self.path)
@@ -88,7 +124,8 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", self._cors_origin())
         self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Stock-Daily-Token")
+        self.send_header("Vary", "Origin")
         self.end_headers()
 
     def handle_save_research_state(self):
@@ -100,10 +137,27 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
                 self.send_error(403, "Origin not allowed")
                 return
 
+            if not _local_token_allowed(self.headers.get("X-Stock-Daily-Token")):
+                self.send_error(403, "Local API credential required")
+                return
+
+            if self.headers.get("Transfer-Encoding"):
+                self.send_error(400, "Transfer-Encoding is not supported")
+                return
+
+            content_type = self.headers.get("Content-Type", "")
+            if content_type.split(";", 1)[0].strip().lower() != "application/json":
+                self.send_error(415, "Content-Type must be application/json")
+                return
+
             # Read request body (guard against oversized payloads)
-            content_length = int(self.headers.get("Content-Length", 0))
-            if content_length > MAX_CONTENT_LENGTH:
-                self.send_error(413, "Request body too large")
+            try:
+                content_length = _parse_content_length(self.headers.get("Content-Length"))
+            except OverflowError as exc:
+                self.send_error(413, str(exc))
+                return
+            except ValueError as exc:
+                self.send_error(400, str(exc))
                 return
             body = self.rfile.read(content_length).decode("utf-8")
 
@@ -143,12 +197,14 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
                 }
                 self.wfile.write(json.dumps(response).encode("utf-8"))
 
-            except Exception as e:
-                self.send_error(500, f"Database error: {str(e)}")
+            except Exception:
+                print("[API] database update failed", file=sys.stderr)
+                self.send_error(500, "Database update failed")
                 return
 
-        except Exception as e:
-            self.send_error(500, f"Server error: {str(e)}")
+        except Exception:
+            print("[API] unexpected request failure", file=sys.stderr)
+            self.send_error(500, "Server error")
             return
 
     def log_message(self, format, *args):
@@ -159,6 +215,8 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
 
 def start_server(host: str = "127.0.0.1", port: int = 8765):
     """Start the API server."""
+    # Create and validate the token before accepting requests. Never print it.
+    get_or_create_local_api_token()
     server = HTTPServer((host, port), ResearchStateHandler)
     print(f"[OK] Research State API server started at http://{host}:{port}")
     print(f"     DB: {_resolved_db_path()}")

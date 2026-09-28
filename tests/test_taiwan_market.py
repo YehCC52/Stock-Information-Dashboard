@@ -1,17 +1,25 @@
 from datetime import date, datetime, timezone
+import subprocess
 
+import pytest
+import requests
 from stock_daily_research.models import TickerConfig
+from stock_daily_research import taiwan_market
 from stock_daily_research.taiwan_market import (
     TPEX_DIVIDEND_URL,
     TPEX_INSTITUTIONAL_SUMMARY_URL,
     TPEX_INSTITUTIONAL_URL,
     TPEX_MONTHLY_REVENUE_URL,
+    TPEX_COMPANY_PROFILE_URL,
+    TPEX_VALUATION_URL,
     TWSE_DAILY_CLOSE_URL,
     TWSE_DIVIDEND_URL,
     TWSE_INSTITUTIONAL_URL,
     TWSE_INSTITUTIONAL_SUMMARY_URL,
     TWSE_MARGIN_URL,
     TWSE_MONTHLY_REVENUE_URL,
+    TWSE_COMPANY_PROFILE_URL,
+    TWSE_VALUATION_URL,
     TaiwanMarketDataProvider,
     _margin_maintenance_snapshot,
     _company_profile_rows,
@@ -46,6 +54,8 @@ def test_provider_normalizes_official_taiwan_disclosures(monkeypatch) -> None:
             return [{code: "2330", revenue_month: "202606", revenue: "100,000", mom: "2.5", yoy: "18.7"}]
         if url == TWSE_DIVIDEND_URL:
             return [{code: "2330", dividend_year: "2025", cash_dividend: "5.0"}]
+        if url in {TWSE_VALUATION_URL, TWSE_COMPANY_PROFILE_URL}:
+            return []
         assert url == TWSE_INSTITUTIONAL_URL
         return {"fields": [ticker_code, foreign, trust, dealer], "data": [["2330", "12,345", "-234", "50"]]}
 
@@ -75,6 +85,42 @@ def test_provider_normalizes_official_taiwan_disclosures(monkeypatch) -> None:
     assert result.warnings == []
 
 
+def test_official_taiwan_valuation_preserves_ttm_basis_and_share_count(monkeypatch) -> None:
+    provider = TaiwanMarketDataProvider(include_market_overview=False)
+
+    def fake_get_json(url: str, params=None):
+        if url == TWSE_VALUATION_URL:
+            return [{
+                "Date": "1150924",
+                "Code": "2330",
+                "PEratio": "21.50",
+                "DividendYield": "1.80",
+                "PBratio": "7.25",
+            }]
+        if url == TWSE_COMPANY_PROFILE_URL:
+            return [{
+                "公司代號": "2330",
+                "公司簡稱": "台積電",
+                "產業別": "24",
+                "已發行普通股數或TDR原股發行股數": "25932370067",
+            }]
+        raise AssertionError(url)
+
+    monkeypatch.setattr(provider, "_get_json", fake_get_json)
+    snapshots = provider._official_valuation_snapshots(
+        [TickerConfig(symbol="2330.TW", company_name="台積電", market="twse")],
+        datetime(2026, 9, 26, tzinfo=timezone.utc),
+        [],
+    )
+
+    snapshot = snapshots["2330.TW"]
+    assert snapshot.as_of_date == date(2026, 9, 24)
+    assert snapshot.metrics["trailing_pe"] == 21.5
+    assert snapshot.metrics["price_to_book"] == 7.25
+    assert snapshot.metrics["reported_issued_shares"] == 25_932_370_067
+    assert "forward_pe" not in snapshot.metrics
+
+
 def test_provider_skips_non_taiwan_tickers_without_network(monkeypatch) -> None:
     provider = TaiwanMarketDataProvider(include_market_overview=False)
     monkeypatch.setattr(provider, "_get_json", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected fetch")))
@@ -86,6 +132,95 @@ def test_provider_skips_non_taiwan_tickers_without_network(monkeypatch) -> None:
 
     assert result.snapshots == {}
     assert result.warnings == []
+
+
+def test_tpex_ssl_error_uses_macos_curl_with_certificate_verification(monkeypatch) -> None:
+    provider = TaiwanMarketDataProvider(include_market_overview=False)
+    calls: list[list[str]] = []
+
+    def fake_get(*args, **kwargs):
+        raise requests.exceptions.SSLError("Subject Key Identifier rejected")
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, b'[{"SecuritiesCompanyCode": "5425"}]', b"")
+
+    monkeypatch.setattr(taiwan_market.requests, "get", fake_get)
+    monkeypatch.setattr(taiwan_market.subprocess, "run", fake_run)
+    monkeypatch.setattr(taiwan_market.sys, "platform", "darwin")
+
+    payload = provider._get_json(TPEX_MONTHLY_REVENUE_URL, params={"date": "20260820"})
+
+    assert payload == [{"SecuritiesCompanyCode": "5425"}]
+    assert calls == [
+        [
+            "/usr/bin/curl", "--fail", "--silent", "--show-error", "--location",
+            "--proto", "=https", "--tlsv1.2", "--connect-timeout", "12",
+            "--max-time", "12", f"{TPEX_MONTHLY_REVENUE_URL}?date=20260820",
+        ]
+    ]
+    assert "--insecure" not in calls[0]
+    assert "-k" not in calls[0]
+
+
+def test_ssl_error_for_non_tpex_source_does_not_use_curl(monkeypatch) -> None:
+    provider = TaiwanMarketDataProvider(include_market_overview=False)
+
+    monkeypatch.setattr(
+        taiwan_market.requests,
+        "get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(requests.exceptions.SSLError("bad cert")),
+    )
+    monkeypatch.setattr(
+        taiwan_market.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("curl must not run")),
+    )
+
+    with pytest.raises(requests.exceptions.SSLError, match="bad cert"):
+        provider._get_json(TWSE_MONTHLY_REVENUE_URL)
+
+
+def test_tpex_tls_fallback_rejects_invalid_utf8_payload(monkeypatch) -> None:
+    provider = TaiwanMarketDataProvider(include_market_overview=False)
+
+    monkeypatch.setattr(
+        taiwan_market.requests,
+        "get",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(requests.exceptions.SSLError("bad cert")),
+    )
+    monkeypatch.setattr(
+        taiwan_market.subprocess,
+        "run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, b"\xff", b""),
+    )
+    monkeypatch.setattr(taiwan_market.sys, "platform", "darwin")
+
+    with pytest.raises(requests.exceptions.RequestException, match="invalid response"):
+        provider._get_json(TPEX_MONTHLY_REVENUE_URL)
+
+
+def test_provider_stops_retrying_a_host_after_dns_failure(monkeypatch) -> None:
+    provider = TaiwanMarketDataProvider(include_market_overview=False)
+    calls = 0
+
+    def fake_get(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise requests.exceptions.ConnectionError("Failed to resolve official host")
+
+    monkeypatch.setattr(taiwan_market.requests, "get", fake_get)
+
+    with pytest.raises(requests.exceptions.ConnectionError):
+        provider._get_json(TWSE_MONTHLY_REVENUE_URL)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        provider._get_json(TWSE_DIVIDEND_URL)
+
+    assert calls == 1
+
+    warnings: list[str] = []
+    assert provider._monthly_revenue(TWSE_MONTHLY_REVENUE_URL, "TWSE", warnings) == {}
+    assert warnings == ["TWSE monthly revenue temporarily unavailable."]
 
 def test_provider_normalizes_tpex_disclosures(monkeypatch) -> None:
     provider = TaiwanMarketDataProvider(include_market_overview=False)
@@ -101,6 +236,8 @@ def test_provider_normalizes_tpex_disclosures(monkeypatch) -> None:
             return [{code: "5425", revenue_month: "11506", revenue: "2,000,000", yoy: "12.5"}]
         if url == TPEX_DIVIDEND_URL:
             return [{code: "5425", dividend_year: "114", cash_dividend: "3.2"}]
+        if url in {TPEX_VALUATION_URL, TPEX_COMPANY_PROFILE_URL}:
+            return []
         assert url == TPEX_INSTITUTIONAL_URL
         return [{
             "Date": "1150714", "SecuritiesCompanyCode": "5425",
@@ -137,6 +274,8 @@ def test_provider_hides_stale_dividend_disclosures(monkeypatch) -> None:
             return []
         if url == TPEX_DIVIDEND_URL:
             return [{code: "5425", dividend_year: "109", cash_dividend: "3.2"}]
+        if url in {TPEX_VALUATION_URL, TPEX_COMPANY_PROFILE_URL}:
+            return []
         assert url == TPEX_INSTITUTIONAL_URL
         return []
 

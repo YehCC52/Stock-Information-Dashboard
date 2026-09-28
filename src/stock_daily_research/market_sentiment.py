@@ -6,7 +6,7 @@ from typing import Any
 import yfinance as yf
 
 from .models import MarketSentiment, MarketSentimentComponent
-from .valuation import YF_HISTORY_TIMEOUT, _series_floats
+from .valuation import YF_HISTORY_TIMEOUT, _series_floats, yfinance_request_gate
 
 
 def fetch_market_sentiment() -> MarketSentiment:
@@ -109,7 +109,12 @@ def _score_vix(value: float) -> float:
 
 def _close_history(symbol: str, *, period: str) -> list[float]:
     try:
-        hist = yf.Ticker(symbol).history(period=period, auto_adjust=True, timeout=YF_HISTORY_TIMEOUT)
+        with yfinance_request_gate():
+            hist = yf.Ticker(symbol).history(
+                period=period,
+                auto_adjust=True,
+                timeout=YF_HISTORY_TIMEOUT,
+            )
     except Exception:
         return []
     if hist is None or getattr(hist, "empty", True) or "Close" not in hist.columns:

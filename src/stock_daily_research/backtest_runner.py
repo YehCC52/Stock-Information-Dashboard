@@ -5,6 +5,7 @@ import json
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
@@ -34,6 +35,14 @@ from .storage import init_db, save_backtest_result
 
 
 SUPPORTED_BACKTEST_MARKETS = ("us", "taiwan", "crypto")
+
+
+class BacktestSetupError(RuntimeError):
+    """Raised when the local environment cannot start a valid backtest."""
+
+
+class BacktestDataUnavailableError(RuntimeError):
+    """Raised when no selected instrument has usable historical prices."""
 
 
 @dataclass(frozen=True)
@@ -81,13 +90,16 @@ def run_backtest(
         [*selected_tickers, *benchmark_tickers(selected_markets)]
     )
     history_start = _history_start(settings)
+    if provider is None and not offline:
+        _require_price_repair_dependency()
     price_provider = provider or HistoricalPriceProvider()
 
     if progress:
         print(
-            "Backtest data: "
-            f"{len(history_tickers)} symbols, "
-            f"{history_start} to {settings.end_date}"
+            "回測資料："
+            f"{len(history_tickers)} 檔，"
+            f"{history_start} 至 {settings.end_date}",
+            flush=True,
         )
     with closing(init_db(db_path)) as conn:
         data = price_provider.load(
@@ -101,10 +113,27 @@ def run_backtest(
         )
         if progress:
             print(
-                "Backtest replay: "
-                f"{len(data.fetched_symbols)} fetched, "
-                f"{len(data.cache_hits)} cached, "
-                f"{len(data.unavailable_symbols)} unavailable"
+                "行情載入："
+                f"下載 {len(data.fetched_symbols)} 檔，"
+                f"快取 {len(data.cache_hits)} 檔，"
+                f"無資料 {len(data.unavailable_symbols)} 檔",
+                flush=True,
+            )
+
+        if not any(
+            data.bars_by_symbol.get(ticker.symbol)
+            for ticker in selected_tickers
+        ):
+            if offline:
+                raise BacktestDataUnavailableError(
+                    f"離線快取中找不到所選 {len(selected_tickers)} 檔標的的歷史行情。"
+                    "首次使用請執行 `python run_backtest.py`（不要加 `--offline`）"
+                    "下載行情並建立快取。"
+                )
+            raise BacktestDataUnavailableError(
+                f"所選 {len(selected_tickers)} 檔標的都沒有取得可用歷史行情。"
+                "請確認網路連線後執行 `python run_backtest.py --refresh-data`；"
+                "個別下載原因已記錄在 SQLite 資料涵蓋狀態。"
             )
 
         market_results = _replay_markets(
@@ -220,10 +249,22 @@ def run_backtest(
 
     if progress:
         print(
-            "Backtest verification: "
-            + ("deterministic replay passed" if deterministic else "FAILED")
+            "重播驗證："
+            + ("結果一致" if deterministic else "結果不一致"),
+            flush=True,
         )
     return BacktestRunArtifacts(result=result, paths=paths, data=data)
+
+
+def _require_price_repair_dependency() -> None:
+    try:
+        import_module("scipy")
+    except (ImportError, OSError) as exc:
+        raise BacktestSetupError(
+            "缺少或無法載入 scipy，不能使用 yfinance 的歷史價格修復功能。"
+            "請先執行 `python -m pip install -e .`，安裝完成後再執行 "
+            "`python run_backtest.py`。"
+        ) from exc
 
 
 def _replay_markets(
@@ -238,16 +279,25 @@ def _replay_markets(
     results: list[BacktestMarketResult] = []
     for item in assumptions:
         if progress:
-            print(f"  Replaying {item.label} ({item.currency})")
-        results.append(
-            run_market_backtest(
-                tickers,
-                bars_by_symbol,
-                settings,
-                item,
-                data_quality_by_symbol=data_quality_by_symbol,
+            print(
+                f"  {item.label}：計算訊號、成交與穩健度...",
+                flush=True,
             )
+        market_result = run_market_backtest(
+            tickers,
+            bars_by_symbol,
+            settings,
+            item,
+            data_quality_by_symbol=data_quality_by_symbol,
         )
+        results.append(market_result)
+        if progress:
+            print(
+                f"  {item.label}完成："
+                f"{market_result.diagnostics.get('actual_sessions', 0)} 個交易日，"
+                f"{market_result.metrics.get('trade_count', 0)} 筆交易。",
+                flush=True,
+            )
     return results
 
 

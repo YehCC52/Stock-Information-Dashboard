@@ -1299,11 +1299,11 @@ def load_next_earnings_date(
     *,
     on_or_after: date,
 ) -> EarningsDate | None:
-    """Best-known earnings date for a ticker from prior runs.
+    """Best-known upcoming earnings date for a ticker from prior runs.
 
-    Prefers the soonest upcoming date (earnings_date >= on_or_after); if none are
-    upcoming, returns the most recent past date. Used as a fallback when the live
-    fetch returns nothing.
+    Calendar rows are schedules, not proof that results were published.  A past
+    estimate must therefore never be returned as a fallback or interpreted as
+    a completed earnings event.
     """
     row = conn.execute(
         """
@@ -1316,18 +1316,6 @@ def load_next_earnings_date(
         """,
         (ticker, on_or_after.isoformat()),
     ).fetchone()
-    if row is None:
-        row = conn.execute(
-            """
-            SELECT ticker, company_name, earnings_date, time_of_day, fiscal_quarter,
-                   fiscal_year, eps_estimate, revenue_estimate, source, source_retrieved_at
-            FROM earnings_dates
-            WHERE ticker = ? AND earnings_date IS NOT NULL
-            ORDER BY earnings_date DESC, source_retrieved_at DESC
-            LIMIT 1
-            """,
-            (ticker,),
-        ).fetchone()
     if row is None:
         return None
     (tkr, company, ed, tod, fq, fy, eps, rev, source, retrieved) = row
@@ -1388,6 +1376,66 @@ def load_latest_valuation_snapshot(
         metrics=metrics,
         retrieved_at=datetime.fromisoformat(retrieved_at_text),
     )
+
+
+def load_latest_valuation_metrics(
+    conn: sqlite3.Connection,
+    ticker: str,
+    *,
+    metric_names: list[str] | tuple[str, ...] | set[str],
+    before_or_on: date,
+    after_or_on: date | None = None,
+    excluded_sources: list[str] | tuple[str, ...] | set[str] = (),
+) -> dict[str, tuple[object, date, str]]:
+    """Return the latest non-null cached value for each requested metric.
+
+    A price-only provider snapshot may be newer than the last usable
+    fundamentals snapshot.  Selecting each requested field independently
+    avoids treating that newer price snapshot as proof that cached analyst or
+    valuation data are unavailable.  The value keeps its own date and source
+    so callers can surface the age instead of silently presenting it as live.
+    """
+    names = tuple(dict.fromkeys(name for name in metric_names if name))
+    if not names:
+        return {}
+
+    placeholders = ", ".join("?" for _ in names)
+    conditions = [
+        "ticker = ?",
+        f"metric_name IN ({placeholders})",
+        "metric_value IS NOT NULL",
+        "as_of_date <= ?",
+    ]
+    params: list[object] = [ticker, *names, before_or_on.isoformat()]
+    if after_or_on is not None:
+        conditions.append("as_of_date >= ?")
+        params.append(after_or_on.isoformat())
+    excluded = tuple(dict.fromkeys(source for source in excluded_sources if source))
+    if excluded:
+        source_placeholders = ", ".join("?" for _ in excluded)
+        conditions.append(f"source NOT IN ({source_placeholders})")
+        params.extend(excluded)
+
+    rows = conn.execute(
+        f"""
+        SELECT metric_name, metric_value, as_of_date, source
+        FROM valuation_snapshots
+        WHERE {' AND '.join(conditions)}
+        ORDER BY metric_name ASC, as_of_date DESC, retrieved_at DESC
+        """,
+        params,
+    ).fetchall()
+    result: dict[str, tuple[object, date, str]] = {}
+    for metric_name, metric_value, as_of_date_text, source in rows:
+        name = str(metric_name)
+        if name in result:
+            continue
+        result[name] = (
+            _coerce_metric_value(metric_value),
+            date.fromisoformat(str(as_of_date_text)),
+            str(source),
+        )
+    return result
 
 
 def load_fresh_valuation_snapshot(

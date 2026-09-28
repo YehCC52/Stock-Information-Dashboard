@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
+import socket
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html import unescape
 import re
+from threading import Event
 from urllib.parse import quote_plus
 
 import feedparser
@@ -143,12 +145,28 @@ def is_noise_article(title: str, url: str) -> bool:
     return False
 
 
+def _is_dns_resolution_failure(exc: BaseException) -> bool:
+    """Recognize requests/urllib3 DNS failures without matching ordinary 4xx."""
+    current: BaseException | None = exc
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, socket.gaierror) or current.__class__.__name__ == "NameResolutionError":
+            return True
+        current = current.__cause__ or current.__context__
+    return "Failed to resolve" in str(exc) or "NameResolutionError" in str(exc)
+
+
 class GoogleNewsRssProvider:
     """Free RSS-based news provider for MVP use."""
 
     def __init__(self, timeout_seconds: int = 20, max_retries: int = 2) -> None:
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
+        # One provider instance is shared by all ticker workers. A DNS outage
+        # for news.google.com affects every domain query, so stop fanning the
+        # same failure out across the whole watchlist for this report run.
+        self._rss_endpoint_unavailable = Event()
 
     def fetch_for_ticker(
         self,
@@ -161,18 +179,28 @@ class GoogleNewsRssProvider:
         A failure on one domain only drops that domain's results; other domains
         continue to be queried.
         """
+        if self._rss_endpoint_unavailable.is_set():
+            return [], ["Google News RSS 暫時無法連線；略過本檔新聞。"]
+
         articles: list[NewsArticle] = []
         warnings: list[str] = []
         domains = ticker.trusted_news_domains or ticker.default_news_domains
         min_published_at = datetime.now(timezone.utc) - timedelta(days=lookback_days)
         for domain in domains:
+            if self._rss_endpoint_unavailable.is_set():
+                warnings.append("Google News RSS 暫時無法連線；略過其餘新聞來源。")
+                break
             try:
                 articles.extend(
                     self._fetch_for_domain(ticker, domain, lookback_days, min_published_at)
                 )
             except Exception as exc:
                 logger.warning("News fetch failed for %s (%s)", domain, ticker.symbol, exc_info=True)
-                warnings.append(f"News fetch failed for {domain}: {exc}")
+                if _is_dns_resolution_failure(exc):
+                    self._rss_endpoint_unavailable.set()
+                    warnings.append("Google News RSS DNS 解析失敗；略過其餘新聞來源。")
+                    break
+                warnings.append(f"新聞來源 {domain} 暫時無法取得；詳細錯誤請見執行日誌。")
 
         return dedupe_articles(articles)[:max_articles], warnings
 
@@ -211,11 +239,15 @@ class GoogleNewsRssProvider:
                 return response
             except requests.RequestException as exc:
                 last_exc = exc
+                # Name resolution cannot be repaired by retrying this same
+                # endpoint seconds later; fail fast so other ticker workers
+                # can activate the shared circuit breaker.
+                if _is_dns_resolution_failure(exc):
+                    raise
                 if attempt < self.max_retries:
                     time.sleep(2 ** attempt)
         assert last_exc is not None
         raise last_exc
-
     def _build_query(self, ticker: TickerConfig, domain: str, lookback_days: int) -> str:
         terms = [ticker.display_symbol, f'"{ticker.company_name}"', *[f'"{alias}"' for alias in ticker.aliases]]
         term_query = " OR ".join(terms)

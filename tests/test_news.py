@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import requests
+
 from stock_daily_research.models import NewsArticle, TickerConfig
 from stock_daily_research.news import (
     GoogleNewsRssProvider,
@@ -208,6 +210,32 @@ def test_fetch_for_ticker_isolates_per_domain_failures(monkeypatch) -> None:
 
     assert articles == [good_article]
     assert any("bad.com" in warning for warning in warnings)
+
+
+def test_news_dns_failure_trips_shared_circuit_breaker(monkeypatch) -> None:
+    ticker = TickerConfig(
+        symbol="BTC-USD",
+        company_name="Bitcoin",
+        market="crypto",
+        trusted_news_domains=["coindesk.com", "cointelegraph.com"],
+    )
+    provider = GoogleNewsRssProvider(max_retries=2)
+    calls = []
+
+    def dns_failure(*_args, **_kwargs):
+        calls.append(1)
+        raise requests.ConnectionError("NameResolutionError: Failed to resolve news.google.com")
+
+    monkeypatch.setattr("stock_daily_research.news.requests.get", dns_failure)
+
+    articles, warnings = provider.fetch_for_ticker(ticker, lookback_days=3, max_articles=10)
+    next_articles, next_warnings = provider.fetch_for_ticker(ticker, lookback_days=3, max_articles=10)
+
+    assert articles == []
+    assert next_articles == []
+    assert len(calls) == 1
+    assert any("DNS" in warning for warning in warnings)
+    assert any("略過本檔" in warning for warning in next_warnings)
 
 def test_taiwan_news_uses_local_edition_and_matches_chinese_identity() -> None:
     ticker = TickerConfig(

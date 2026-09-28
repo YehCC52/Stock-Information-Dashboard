@@ -2,7 +2,10 @@ import pytest
 
 from stock_daily_research.api_server import (
     DEFAULT_DB_PATH,
+    MAX_CONTENT_LENGTH,
+    _local_token_allowed,
     _origin_allowed,
+    _parse_content_length,
     _resolved_db_path,
     normalize_research_state_payload,
 )
@@ -56,3 +59,29 @@ def test_origin_allowed_accepts_local_and_non_browser(origin) -> None:
 )
 def test_origin_allowed_rejects_remote_sites(origin) -> None:
     assert _origin_allowed(origin) is False
+
+
+@pytest.mark.parametrize("content_length", [None, "", "-1", "0", "not-a-number"])
+def test_content_length_rejects_missing_or_invalid_values(content_length) -> None:
+    with pytest.raises(ValueError):
+        _parse_content_length(content_length)
+
+
+def test_content_length_rejects_oversized_value() -> None:
+    with pytest.raises(OverflowError, match="Request body too large"):
+        _parse_content_length(str(MAX_CONTENT_LENGTH + 1))
+
+
+def test_content_length_accepts_bounded_positive_value() -> None:
+    assert _parse_content_length("1024") == 1024
+
+
+def test_local_token_uses_constant_time_comparison(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "stock_daily_research.api_server.get_or_create_local_api_token",
+        lambda: "local-api-token-for-test-0123456789abcdef",
+    )
+
+    assert _local_token_allowed("local-api-token-for-test-0123456789abcdef") is True
+    assert _local_token_allowed("wrong-token") is False
+    assert _local_token_allowed(None) is False

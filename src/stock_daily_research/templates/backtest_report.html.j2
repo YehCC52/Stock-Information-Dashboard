@@ -243,6 +243,31 @@
     th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
     tbody tr:last-child td { border-bottom: 0; }
     .empty { padding: 24px; text-align: center; color: var(--muted); border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+    .data-empty {
+      padding: 28px 0;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+    }
+    .data-empty-label { color: var(--warn); font-size: 12px; font-weight: 700; }
+    .data-empty h3 { margin: 4px 0 8px; font-size: 19px; }
+    .data-empty p { max-width: 780px; color: var(--muted); }
+    .recovery-command {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 16px 0 8px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .recovery-command code {
+      min-width: 0;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      background: var(--surface);
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
     .warnings { margin: 0; padding-left: 20px; color: var(--muted); }
     .warnings li + li { margin-top: 5px; }
     .audit {
@@ -280,6 +305,7 @@
       .metric-value { font-size: 18px; }
       .section { padding: 16px 0; }
       .chart-wrap { height: 220px; padding: 8px; }
+      .recovery-command { align-items: stretch; flex-direction: column; }
     }
     @media print {
       :root { color-scheme: light; }
@@ -312,7 +338,7 @@
     <nav class="market-switch" aria-label="回測市場">
       {% for view in market_views %}
       <button class="market-tab" type="button" data-market="{{ view.result.market }}" aria-selected="{{ 'true' if loop.first else 'false' }}">
-        {{ view.result.label }}
+        {{ view.result.label }}{% if not view.data_state.available %} · 無資料{% endif %}
       </button>
       {% endfor %}
     </nav>
@@ -324,11 +350,12 @@
       <div class="market-heading">
         <div>
           <h2>{{ market.label }}回測結果</h2>
-          <p class="currency-note">幣別 {{ market.currency }} · 基準 {{ market.benchmark_symbol }} · 樣本外起點 {{ market.split_date }}</p>
+          <p class="currency-note">幣別 {{ market.currency }} · 基準 {{ market.benchmark_symbol }}{% if view.data_state.available %} · 樣本外起點 {{ market.split_date }}{% endif %}</p>
         </div>
         <div class="currency-note">各市場資金與績效獨立計算</div>
       </div>
 
+      {% if view.data_state.available %}
       <section class="metrics" aria-label="{{ market.label }}核心績效">
         <div class="metric">
           <div class="metric-label">策略報酬</div>
@@ -534,6 +561,19 @@
         <div class="empty">本區間沒有完成交易。請先檢查訊號漏斗、資料涵蓋率與參數設定。</div>
         {% endif %}
       </section>
+
+      {% else %}
+      <section class="data-empty" role="status" aria-live="polite">
+        <div class="data-empty-label">目前無法判讀</div>
+        <h3>尚未載入{{ market.label }}回測行情</h3>
+        <p>這個市場沒有可供計算的歷史價格，因此不顯示 0% 或 N/A，以免被誤認為策略績效。</p>
+        <div class="recovery-command">
+          <span>重新取得行情</span>
+          <code>{{ view.data_state.retry_command }}</code>
+        </div>
+        <p>第一次使用請勿加上 <code>--offline</code>；成功下載一次後，才能用離線模式重跑。</p>
+      </section>
+      {% endif %}
 
       <section class="section">
         <div class="section-head"><h3>限制與注意事項</h3></div>

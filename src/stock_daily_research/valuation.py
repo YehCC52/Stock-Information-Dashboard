@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import math
+import re
 from numbers import Real
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from contextlib import contextmanager
+from threading import Lock
+from time import monotonic, sleep
 from typing import Any
 
+import pandas as pd
+import requests
 import yfinance as yf
 
 from .models import EarningsDate, TickerConfig, ValuationSnapshot
@@ -12,6 +18,43 @@ from .models import EarningsDate, TickerConfig, ValuationSnapshot
 # Explicit bound on yfinance price-history calls. yfinance defaults to 10s
 # internally; pin it here so the timeout is visible and tunable in one place.
 YF_HISTORY_TIMEOUT = 10
+# Yahoo Finance is an unofficial, rate-limited source. The daily runner has
+# several concurrent provider paths, so serialize its request groups across the
+# process and leave a small gap between them. This favors a complete delayed
+# report over a fast run that loses every market (including crypto) to 429s.
+YF_MIN_REQUEST_INTERVAL_SECONDS = 0.75
+_YF_REQUEST_LOCK = Lock()
+_yf_last_request_at = 0.0
+# Nasdaq's public quote-history endpoint is only a price-history fallback for
+# US listings.  It deliberately does not replace Yahoo's fundamentals or
+# earnings coverage, and remains bounded/serialized like the Yahoo calls.
+NASDAQ_HISTORY_URL = "https://api.nasdaq.com/api/quote/{symbol}/historical"
+NASDAQ_SUMMARY_URL = "https://api.nasdaq.com/api/quote/{symbol}/summary"
+NASDAQ_EPS_URL = "https://api.nasdaq.com/api/quote/{symbol}/eps"
+NASDAQ_EARNINGS_DATE_URL = "https://api.nasdaq.com/api/analyst/{symbol}/earnings-date"
+NASDAQ_HISTORY_TIMEOUT = 10
+NASDAQ_MIN_REQUEST_INTERVAL_SECONDS = 0.25
+NASDAQ_HISTORY_LIMIT = 5000
+NASDAQ_US_PRICE_SOURCE = "Nasdaq 公開歷史日線（美股價格備援）"
+NASDAQ_US_FUNDAMENTALS_SOURCE = "Nasdaq 公開摘要與 EPS（美股基本面備援）"
+NASDAQ_EARNINGS_SCHEDULED_SOURCE = "Nasdaq/Zacks 公開財報日曆（已排程）"
+NASDAQ_EARNINGS_ESTIMATED_SOURCE = "Nasdaq/Zacks 公開財報日曆（預估）"
+YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+YAHOO_CHART_TIMEOUT = 10
+YAHOO_CHART_PRICE_SOURCE = "Yahoo Finance Chart 公開日線（價格與技術備援）"
+COINBASE_EXCHANGE_CANDLES_URL = "https://api.exchange.coinbase.com/products/{product_id}/candles"
+COINBASE_CRYPTO_PRODUCTS = {"BTC-USD": "BTC-USD", "ETH-USD": "ETH-USD"}
+COINBASE_TIMEOUT = 10
+COINBASE_MIN_REQUEST_INTERVAL_SECONDS = 1.0
+COINBASE_CRYPTO_PRICE_SOURCE = "Coinbase Exchange 公開日 K 線（加密資產價格備援）"
+_NASDAQ_HISTORY_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "User-Agent": "Mozilla/5.0 (compatible; StockDailyResearch/1.0)",
+}
+_NASDAQ_REQUEST_LOCK = Lock()
+_nasdaq_last_request_at = 0.0
+_COINBASE_REQUEST_LOCK = Lock()
+_coinbase_last_request_at = 0.0
 TECHNICAL_HISTORY_VERSION = 3
 TECHNICAL_HISTORY_PERIOD = "2y"
 MOVING_AVERAGE_PERIODS = (5, 10, 20, 60, 120, 200, 240)
@@ -44,7 +87,635 @@ YFINANCE_FIELD_MAP = {
 }
 
 
+@contextmanager
+def yfinance_request_gate():
+    """Serialize Yahoo request groups to avoid burst rate limiting."""
+    global _yf_last_request_at
+    with _YF_REQUEST_LOCK:
+        delay = YF_MIN_REQUEST_INTERVAL_SECONDS - (monotonic() - _yf_last_request_at)
+        if delay > 0:
+            sleep(delay)
+        try:
+            yield
+        finally:
+            _yf_last_request_at = monotonic()
+
+
 def fetch_yfinance_valuation(ticker: TickerConfig) -> ValuationSnapshot:
+    """Fetch one valuation snapshot without bursting Yahoo Finance."""
+    with yfinance_request_gate():
+        return _fetch_yfinance_valuation(ticker)
+
+
+@contextmanager
+def nasdaq_history_request_gate():
+    """Pace starts to the public Nasdaq fallback without serializing downloads."""
+    global _nasdaq_last_request_at
+    with _NASDAQ_REQUEST_LOCK:
+        delay = NASDAQ_MIN_REQUEST_INTERVAL_SECONDS - (monotonic() - _nasdaq_last_request_at)
+        if delay > 0:
+            sleep(delay)
+        _nasdaq_last_request_at = monotonic()
+    yield
+
+
+@contextmanager
+def coinbase_request_gate():
+    """Pace public Coinbase requests so two crypto assets do not burst together."""
+    global _coinbase_last_request_at
+    with _COINBASE_REQUEST_LOCK:
+        delay = COINBASE_MIN_REQUEST_INTERVAL_SECONDS - (monotonic() - _coinbase_last_request_at)
+        if delay > 0:
+            sleep(delay)
+        _coinbase_last_request_at = monotonic()
+    yield
+
+
+def fetch_nasdaq_us_price_valuation(
+    ticker: TickerConfig,
+    *,
+    as_of: date | None = None,
+) -> ValuationSnapshot:
+    """Fetch two years of US daily prices from Nasdaq's public history endpoint.
+
+    This is a narrowly-scoped fallback for a Yahoo outage: it supplies daily
+    OHLCV-derived price and technical metrics only.  Fundamentals, analyst
+    estimates, and earnings intentionally remain unavailable rather than being
+    copied from an old Yahoo snapshot.  ``as_of`` makes historical report runs
+    point-in-time safe.
+    """
+    if ticker.market != "us":
+        raise ValueError("Nasdaq public history fallback supports US tickers only")
+
+    retrieved_at = datetime.now(timezone.utc)
+    requested_end = as_of or retrieved_at.date()
+    requested_start = requested_end - timedelta(days=730)
+    params = {
+        "assetclass": "stocks",
+        "fromdate": requested_start.isoformat(),
+        "todate": requested_end.isoformat(),
+        "limit": NASDAQ_HISTORY_LIMIT,
+    }
+    with nasdaq_history_request_gate():
+        response = requests.get(
+            NASDAQ_HISTORY_URL.format(symbol=ticker.symbol),
+            params=params,
+            headers=_NASDAQ_HISTORY_HEADERS,
+            timeout=NASDAQ_HISTORY_TIMEOUT,
+        )
+    response.raise_for_status()
+
+    try:
+        rows = response.json()["data"]["tradesTable"]["rows"]
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Nasdaq public history returned an unexpected response") from exc
+    history = _nasdaq_history_to_frame(rows)
+    if history.empty:
+        raise ValueError(f"Nasdaq public history returned no usable daily prices for {ticker.symbol}")
+
+    technical = technical_indicators_from_history(history)
+    closes = [_finite_float(value) for value in history["Close"].tolist()]
+    valid_closes = [value for value in closes if value is not None and value > 0]
+    if not valid_closes:
+        raise ValueError(f"Nasdaq public history returned no usable close for {ticker.symbol}")
+
+    metrics = normalize_yfinance_metrics({})
+    metrics.update(empty_analyst_target_metrics())
+    metrics.update(empty_estimate_metrics())
+    metrics.update(technical)
+    metrics["last_close"] = valid_closes[-1]
+    metrics["previous_close"] = valid_closes[-2] if len(valid_closes) >= 2 else None
+    highs = [_finite_float(value) for value in history["High"].tolist()]
+    lows = [_finite_float(value) for value in history["Low"].tolist()]
+    valid_highs = [value for value in highs if value is not None and value > 0]
+    valid_lows = [value for value in lows if value is not None and value > 0]
+    metrics["fifty_two_week_high"] = max(valid_highs) if valid_highs else None
+    metrics["fifty_two_week_low"] = min(valid_lows) if valid_lows else None
+
+    latest_index = history.index[-1]
+    latest_date = latest_index.date() if hasattr(latest_index, "date") else requested_end
+    return ValuationSnapshot(
+        ticker=ticker.symbol,
+        as_of_date=latest_date,
+        source=NASDAQ_US_PRICE_SOURCE,
+        metrics=metrics,
+        retrieved_at=retrieved_at,
+    )
+
+
+def fetch_yahoo_chart_price_valuation(
+    ticker: TickerConfig,
+    *,
+    as_of: date | None = None,
+) -> ValuationSnapshot:
+    """Fetch adjusted OHLCV directly from Yahoo's public chart endpoint.
+
+    This path is intentionally independent from ``quoteSummary`` and the
+    yfinance object's metadata calls.  A temporary metadata/crumb outage must
+    not erase prices and technical indicators when the chart endpoint is still
+    healthy.  It supplies no fundamentals or analyst estimates; those remain
+    unavailable until a suitable provider or dated cache is available.
+    """
+    retrieved_at = datetime.now(timezone.utc)
+    requested_end = as_of or retrieved_at.date()
+    period1 = datetime.combine(
+        requested_end - timedelta(days=800),
+        datetime.min.time(),
+        tzinfo=timezone.utc,
+    )
+    period2 = datetime.combine(
+        requested_end + timedelta(days=1),
+        datetime.min.time(),
+        tzinfo=timezone.utc,
+    )
+    params = {
+        "period1": int(period1.timestamp()),
+        "period2": int(period2.timestamp()),
+        "interval": "1d",
+        "events": "div,splits",
+        "includeAdjustedClose": "true",
+    }
+    with yfinance_request_gate():
+        response = requests.get(
+            YAHOO_CHART_URL.format(symbol=ticker.symbol),
+            params=params,
+            headers=_NASDAQ_HISTORY_HEADERS,
+            timeout=YAHOO_CHART_TIMEOUT,
+        )
+    response.raise_for_status()
+    try:
+        result = response.json()["chart"]["result"][0]
+        timestamps = result["timestamp"]
+        quote = result["indicators"]["quote"][0]
+        adjusted = result["indicators"].get("adjclose", [{}])[0].get("adjclose", [])
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Yahoo chart returned an unexpected response") from exc
+
+    history = _yahoo_chart_to_frame(timestamps, quote, adjusted)
+    if history.empty:
+        raise ValueError(f"Yahoo chart returned no usable daily prices for {ticker.symbol}")
+    history = history[history.index.date <= requested_end]
+    if history.empty:
+        raise ValueError(f"Yahoo chart returned no rows on or before {requested_end.isoformat()}")
+
+    technical = technical_indicators_from_history(history)
+    closes = [_finite_float(value) for value in history["Close"].tolist()]
+    valid_closes = [value for value in closes if value is not None and value > 0]
+    if not valid_closes:
+        raise ValueError(f"Yahoo chart returned no usable close for {ticker.symbol}")
+
+    metrics = normalize_yfinance_metrics({})
+    metrics.update(empty_analyst_target_metrics())
+    metrics.update(empty_estimate_metrics())
+    metrics.update(technical)
+    metrics["last_close"] = valid_closes[-1]
+    metrics["previous_close"] = valid_closes[-2] if len(valid_closes) >= 2 else None
+    recent = history.tail(252)
+    highs = [_finite_float(value) for value in recent["High"].tolist()]
+    lows = [_finite_float(value) for value in recent["Low"].tolist()]
+    valid_highs = [value for value in highs if value is not None and value > 0]
+    valid_lows = [value for value in lows if value is not None and value > 0]
+    metrics["fifty_two_week_high"] = max(valid_highs) if valid_highs else None
+    metrics["fifty_two_week_low"] = min(valid_lows) if valid_lows else None
+
+    latest_index = history.index[-1]
+    latest_date = latest_index.date() if hasattr(latest_index, "date") else requested_end
+    return ValuationSnapshot(
+        ticker=ticker.symbol,
+        as_of_date=latest_date,
+        source=YAHOO_CHART_PRICE_SOURCE,
+        metrics=metrics,
+        retrieved_at=retrieved_at,
+    )
+
+
+def fetch_nasdaq_us_fundamentals(ticker: TickerConfig) -> ValuationSnapshot:
+    """Fetch live US-company basics from Nasdaq's public quote pages.
+
+    This is deliberately a *current-report* fallback rather than a historical
+    data source: its public summary and EPS views do not expose point-in-time
+    historical revisions.  The runner therefore only enables it for a report
+    generated for its current date.  Missing fields remain missing; the
+    function never guesses a valuation or a consensus range.
+    """
+    if ticker.market != "us" or not ticker.has_fundamentals:
+        raise ValueError("Nasdaq public fundamentals fallback supports US company tickers only")
+
+    retrieved_at = datetime.now(timezone.utc)
+    metrics: dict[str, Any] = {}
+    errors: list[Exception] = []
+    try:
+        summary_payload = _nasdaq_get_json(
+            NASDAQ_SUMMARY_URL.format(symbol=ticker.symbol),
+            params={"assetclass": "stocks"},
+        )
+        metrics.update(_nasdaq_summary_metrics(summary_payload))
+    except (requests.RequestException, ValueError) as exc:
+        errors.append(exc)
+
+    try:
+        eps_payload = _nasdaq_get_json(
+            NASDAQ_EPS_URL.format(symbol=ticker.symbol),
+            params={"assetclass": "stocks"},
+        )
+        metrics.update(_nasdaq_eps_metrics(eps_payload))
+    except (requests.RequestException, ValueError) as exc:
+        errors.append(exc)
+
+    if not metrics:
+        detail = "; ".join(str(error) for error in errors) or "no usable fields"
+        raise ValueError(f"Nasdaq public fundamentals returned no usable fields: {detail}")
+    return ValuationSnapshot(
+        ticker=ticker.symbol,
+        as_of_date=retrieved_at.date(),
+        source=NASDAQ_US_FUNDAMENTALS_SOURCE,
+        metrics=metrics,
+        retrieved_at=retrieved_at,
+    )
+
+
+def fetch_nasdaq_earnings_date(ticker: TickerConfig) -> EarningsDate:
+    """Fetch a US company's next earnings date from Nasdaq's public page.
+
+    Nasdaq labels algorithm-derived dates explicitly.  Preserve that distinction
+    in ``source`` so the report can lower confidence without pretending an
+    estimate is company-confirmed.  This endpoint is current-state only and must
+    not be used while regenerating historical reports.
+    """
+    if ticker.market != "us" or not ticker.has_earnings:
+        raise ValueError("Nasdaq earnings calendar supports US company tickers only")
+
+    retrieved_at = datetime.now(timezone.utc)
+    payload = _nasdaq_get_json(
+        NASDAQ_EARNINGS_DATE_URL.format(symbol=ticker.symbol),
+        params={"assetclass": "stocks"},
+    )
+    try:
+        data = payload["data"]
+        announcement = str(data.get("announcement") or "")
+        report_text = str(data.get("reportText") or "")
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("Nasdaq earnings date returned an unexpected response") from exc
+    earnings_date = _nasdaq_earnings_announcement_date(announcement)
+    if earnings_date is None:
+        raise ValueError("Nasdaq earnings date did not include a usable date")
+
+    lowered = report_text.lower()
+    if "after market close" in lowered:
+        time_of_day = "after_market"
+    elif "before market open" in lowered or "before the market opens" in lowered:
+        time_of_day = "before_market"
+    else:
+        time_of_day = "unknown"
+    estimated = "estimated to report" in lowered or "derived from an algorithm" in lowered
+    source = NASDAQ_EARNINGS_ESTIMATED_SOURCE if estimated else NASDAQ_EARNINGS_SCHEDULED_SOURCE
+
+    fiscal_year = None
+    fiscal_quarter = None
+    fiscal_match = re.search(r"fiscal\s+quarter\s+ending\s+([A-Za-z]{3})\s+(\d{4})", report_text, re.I)
+    if fiscal_match:
+        fiscal_quarter = fiscal_match.group(1).title()
+        fiscal_year = int(fiscal_match.group(2))
+    eps_estimate = None
+    eps_match = re.search(
+        r"consensus\s+EPS\s+forecast.*?\$?(-?\d[\d,]*(?:\.\d+)?)",
+        report_text,
+        re.I,
+    )
+    if eps_match:
+        eps_estimate = _nasdaq_number(eps_match.group(1))
+
+    return EarningsDate(
+        ticker=ticker.symbol,
+        company_name=ticker.company_name,
+        earnings_date=earnings_date,
+        time_of_day=time_of_day,
+        fiscal_quarter=fiscal_quarter,
+        fiscal_year=fiscal_year,
+        eps_estimate=eps_estimate,
+        revenue_estimate=None,
+        source=source,
+        source_retrieved_at=retrieved_at,
+    )
+
+
+def _nasdaq_earnings_announcement_date(value: str) -> date | None:
+    match = re.search(r"([A-Za-z]{3})\s+(\d{1,2}),\s+(\d{4})", value)
+    if not match:
+        return None
+    try:
+        return datetime.strptime(" ".join(match.groups()), "%b %d %Y").date()
+    except ValueError:
+        return None
+
+
+def fetch_coinbase_crypto_price_valuation(
+    ticker: TickerConfig,
+    *,
+    as_of: date | None = None,
+) -> ValuationSnapshot:
+    """Fetch supported crypto OHLCV daily candles from public Coinbase Exchange.
+
+    The public candles endpoint is capped at 300 periods per request.  Fetch
+    a bounded two-year history in chronological chunks so the technical
+    snapshot has the same OHLCV-derived semantics as the primary provider.
+    ``as_of`` bounds historical report runs and prevents future prices from
+    entering a regenerated dated report.
+    """
+    if ticker.market != "crypto":
+        raise ValueError("Coinbase public fallback supports crypto tickers only")
+    product_id = COINBASE_CRYPTO_PRODUCTS.get(ticker.symbol.upper())
+    if product_id is None:
+        raise ValueError(f"Coinbase public fallback has no configured product for {ticker.symbol}")
+
+    retrieved_at = datetime.now(timezone.utc)
+    requested_end = as_of or retrieved_at.date()
+    requested_start = requested_end - timedelta(days=730)
+    rows: list[Any] = []
+    chunk_start = requested_start
+    while chunk_start <= requested_end:
+        # Coinbase permits a maximum of 300 candles.  Its boundaries are
+        # inclusive, so each chunk spans at most 300 calendar sessions.
+        chunk_end = min(chunk_start + timedelta(days=299), requested_end)
+        params = {
+            "start": f"{chunk_start.isoformat()}T00:00:00Z",
+            "end": f"{chunk_end.isoformat()}T00:00:00Z",
+            "granularity": 86400,
+        }
+        with coinbase_request_gate():
+            response = requests.get(
+                COINBASE_EXCHANGE_CANDLES_URL.format(product_id=product_id),
+                params=params,
+                headers=_NASDAQ_HISTORY_HEADERS,
+                timeout=COINBASE_TIMEOUT,
+            )
+        response.raise_for_status()
+        try:
+            chunk_rows = response.json()
+        except ValueError as exc:
+            raise ValueError("Coinbase public candles endpoint returned invalid JSON") from exc
+        if not isinstance(chunk_rows, list):
+            raise ValueError("Coinbase public candles endpoint returned an unexpected response")
+        rows.extend(chunk_rows)
+        chunk_start = chunk_end + timedelta(days=1)
+
+    history = _coinbase_candles_to_frame(rows, requested_end)
+    if history.empty:
+        raise ValueError(f"Coinbase public candles endpoint returned no usable prices for {ticker.symbol}")
+    technical = technical_indicators_from_history(history)
+    closes = [_finite_float(value) for value in history["Close"].tolist()]
+    valid_closes = [value for value in closes if value is not None and value > 0]
+    if not valid_closes:
+        raise ValueError(f"Coinbase public candles endpoint returned no valid close for {ticker.symbol}")
+    latest_index = history.index[-1]
+    latest_date = latest_index.date() if hasattr(latest_index, "date") else requested_end
+    metrics = normalize_yfinance_metrics({})
+    metrics.update(empty_analyst_target_metrics())
+    metrics.update(empty_estimate_metrics())
+    metrics.update(technical)
+    metrics["last_close"] = valid_closes[-1]
+    metrics["previous_close"] = valid_closes[-2] if len(valid_closes) >= 2 else None
+    return ValuationSnapshot(
+        ticker=ticker.symbol,
+        as_of_date=latest_date,
+        source=COINBASE_CRYPTO_PRICE_SOURCE,
+        metrics=metrics,
+        retrieved_at=retrieved_at,
+    )
+
+
+def _coinbase_candles_to_frame(rows: Any, requested_end: date) -> pd.DataFrame:
+    """Normalize Coinbase `[time, low, high, open, close, volume]` candles."""
+    records: dict[date, dict[str, float | datetime]] = {}
+    if not isinstance(rows, list):
+        return pd.DataFrame()
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        timestamp = _finite_float(row[0])
+        low = _finite_float(row[1])
+        high = _finite_float(row[2])
+        open_price = _finite_float(row[3])
+        close = _finite_float(row[4])
+        volume = _finite_float(row[5])
+        if (
+            timestamp is None
+            or close is None
+            or close <= 0
+            or low is None
+            or high is None
+            or open_price is None
+        ):
+            continue
+        try:
+            session_datetime = datetime.fromtimestamp(timestamp, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            continue
+        session_date = session_datetime.date()
+        if session_date > requested_end:
+            continue
+        records[session_date] = {
+            "Date": session_datetime,
+            "Open": open_price,
+            "High": high,
+            "Low": low,
+            "Close": close,
+            "Volume": max(0.0, volume or 0.0),
+        }
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame.from_records(list(records.values())).set_index("Date").sort_index()
+
+
+def _nasdaq_get_json(url: str, *, params: dict[str, object]) -> dict[str, Any]:
+    """Bound and retry the public Nasdaq web endpoints once for transient loss."""
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            with nasdaq_history_request_gate():
+                response = requests.get(
+                    url,
+                    params=params,
+                    headers=_NASDAQ_HISTORY_HEADERS,
+                    timeout=NASDAQ_HISTORY_TIMEOUT,
+                )
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Nasdaq public endpoint returned a non-object payload")
+            return payload
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+            if attempt == 0:
+                sleep(0.5)
+    assert last_error is not None
+    raise last_error
+
+
+def _nasdaq_summary_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        summary = payload["data"]["summaryData"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Nasdaq public summary returned an unexpected response") from exc
+    if not isinstance(summary, dict):
+        raise ValueError("Nasdaq public summary did not include summary data")
+
+    def value(name: str) -> Any:
+        row = summary.get(name)
+        return row.get("value") if isinstance(row, dict) else None
+
+    metrics: dict[str, Any] = {}
+    market_cap = _nasdaq_number(value("MarketCap"))
+    if market_cap is not None and market_cap > 0:
+        metrics["market_cap"] = market_cap
+    one_year_target = _nasdaq_number(value("OneYrTarget"))
+    if one_year_target is not None and one_year_target > 0:
+        # Nasdaq's public page exposes one target, not a distribution.  Store
+        # it as the existing mean-target field while presentation names its
+        # actual source instead of claiming an analyst-count consensus.
+        metrics["analyst_target_mean"] = one_year_target
+    for raw_key, metric_key in (("Sector", "sector"), ("Industry", "industry")):
+        raw = value(raw_key)
+        if isinstance(raw, str) and raw.strip() and raw.strip().upper() != "N/A":
+            metrics[metric_key] = raw.strip()
+    return metrics
+
+
+def _nasdaq_eps_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        rows = payload["data"]["earningsPerShare"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Nasdaq public EPS returned an unexpected response") from exc
+    if not isinstance(rows, list):
+        raise ValueError("Nasdaq public EPS did not include a row list")
+
+    previous: list[tuple[float, float | None]] = []
+    upcoming: list[float] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_type = str(row.get("type", "")).lower()
+        earnings = _finite_float(row.get("earnings"))
+        consensus = _finite_float(row.get("consensus"))
+        if row_type == "previousquarter" and earnings is not None:
+            previous.append((earnings, consensus))
+        elif row_type == "upcomingquarter" and consensus is not None:
+            # Zero and negative consensus values are valid GAAP forecasts.
+            # Dropping them makes loss-making companies look as if their
+            # forecast were unavailable, and also drops a valid zero first
+            # quarter (which then prevents a complete four-quarter FY sum).
+            upcoming.append(consensus)
+
+    metrics: dict[str, Any] = {}
+    if len(previous) >= 4:
+        metrics["ttm_eps"] = round(sum(value for value, _ in previous[:4]), 4)
+    if len(upcoming) >= 4:
+        forward_eps = round(sum(upcoming[:4]), 4)
+        metrics["forward_eps"] = forward_eps
+        metrics["next_fy_eps"] = forward_eps
+    if previous:
+        latest_eps, latest_estimate = previous[0]
+        metrics["latest_reported_eps"] = latest_eps
+        if latest_estimate is not None:
+            metrics["latest_eps_estimate"] = latest_estimate
+            if latest_estimate != 0:
+                metrics["latest_eps_surprise_pct"] = round(
+                    (latest_eps - latest_estimate) / abs(latest_estimate) * 100.0,
+                    2,
+                )
+    return metrics
+
+
+def _nasdaq_history_to_frame(rows: Any) -> pd.DataFrame:
+    """Normalize Nasdaq's reverse-chronological display rows into OHLCV bars."""
+    records: list[dict[str, float | datetime]] = []
+    if not isinstance(rows, list):
+        return pd.DataFrame()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_date = row.get("date")
+        try:
+            session_date = datetime.strptime(str(raw_date), "%m/%d/%Y")
+        except (TypeError, ValueError):
+            continue
+        close = _nasdaq_number(row.get("close"))
+        if close is None or close <= 0:
+            continue
+        high = _nasdaq_number(row.get("high")) or close
+        low = _nasdaq_number(row.get("low")) or close
+        open_price = _nasdaq_number(row.get("open")) or close
+        volume = _nasdaq_number(row.get("volume")) or 0.0
+        records.append({
+            "Date": session_date,
+            "Open": open_price,
+            "High": high,
+            "Low": low,
+            "Close": close,
+            "Volume": max(0.0, volume),
+        })
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame.from_records(records).set_index("Date").sort_index()
+
+
+def _yahoo_chart_to_frame(
+    timestamps: Any,
+    quote: Any,
+    adjusted_closes: Any,
+) -> pd.DataFrame:
+    """Normalize Yahoo Chart arrays and apply its split/dividend adjustment."""
+    if not isinstance(timestamps, list) or not isinstance(quote, dict):
+        return pd.DataFrame()
+    arrays = {
+        "Open": quote.get("open"),
+        "High": quote.get("high"),
+        "Low": quote.get("low"),
+        "Close": quote.get("close"),
+        "Volume": quote.get("volume"),
+    }
+    if any(not isinstance(values, list) for values in arrays.values()):
+        return pd.DataFrame()
+
+    records: list[dict[str, float | datetime]] = []
+    for index, raw_timestamp in enumerate(timestamps):
+        try:
+            session_date = datetime.fromtimestamp(int(raw_timestamp), timezone.utc)
+            raw_close = _finite_float(arrays["Close"][index])
+        except (IndexError, TypeError, ValueError, OverflowError):
+            continue
+        if raw_close is None or raw_close <= 0:
+            continue
+        adjusted_close = (
+            _finite_float(adjusted_closes[index])
+            if isinstance(adjusted_closes, list) and index < len(adjusted_closes)
+            else None
+        )
+        factor = adjusted_close / raw_close if adjusted_close and adjusted_close > 0 else 1.0
+        record: dict[str, float | datetime] = {
+            "Date": session_date,
+            "Close": adjusted_close or raw_close,
+            "Volume": max(0.0, _finite_float(arrays["Volume"][index]) or 0.0),
+        }
+        for key in ("Open", "High", "Low"):
+            try:
+                value = _finite_float(arrays[key][index])
+            except (IndexError, TypeError):
+                value = None
+            record[key] = (value * factor) if value is not None else record["Close"]
+        records.append(record)
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame.from_records(records).set_index("Date").sort_index()
+
+
+def _nasdaq_number(value: Any) -> float | None:
+    if isinstance(value, str):
+        value = value.replace("$", "").replace(",", "").strip()
+    return _finite_float(value)
+
+
+def _fetch_yfinance_valuation(ticker: TickerConfig) -> ValuationSnapshot:
     retrieved_at = datetime.now(timezone.utc)
     yf_ticker = yf.Ticker(ticker.symbol)
     has_fundamentals = ticker.has_fundamentals and ticker.market != "crypto"
@@ -927,6 +1598,12 @@ def _clean_metric(value: Any) -> Any:
 
 
 def fetch_yfinance_earnings_date(ticker: TickerConfig) -> EarningsDate:
+    """Fetch the earnings calendar under the shared Yahoo request gate."""
+    with yfinance_request_gate():
+        return _fetch_yfinance_earnings_date(ticker)
+
+
+def _fetch_yfinance_earnings_date(ticker: TickerConfig) -> EarningsDate:
     retrieved_at = datetime.now(timezone.utc)
     yf_ticker = yf.Ticker(ticker.symbol)
     earnings_date = None

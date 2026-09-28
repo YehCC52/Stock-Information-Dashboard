@@ -14,6 +14,13 @@
 {% set m = market.metrics %}
 ## {{ market.label }}（{{ market.currency }}）
 
+{% if not view.data_state.available %}
+> **目前無法判讀：尚未載入{{ market.label }}回測行情。** 這不是 0% 報酬；目前沒有可供計算的歷史價格。
+
+- 重新取得行情：`{{ view.data_state.retry_command }}`
+- 第一次使用請勿加上 `--offline`；成功下載一次後，才能用離線模式重跑。
+
+{% else %}
 | 指標 | 數值 |
 | --- | ---: |
 | 策略報酬 | {{ "%.2f%%"|format(m.total_return_pct) if m.total_return_pct is not none else "N/A" }} |
@@ -94,6 +101,8 @@
 {% endfor %}
 {% else %}
 本區間沒有完成交易，請檢查訊號漏斗與資料涵蓋率。
+{% endif %}
+
 {% endif %}
 
 ### 限制

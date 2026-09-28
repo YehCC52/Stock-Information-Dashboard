@@ -19,6 +19,7 @@ MARKET_CAP_DRIFT_PCT = 10.0
 MARKET_CAP_PRICE_SYNC_PCT = 2.0
 PE_CEILING = 1000.0
 STALE_HOURS = 36
+STALE_FUNDAMENTALS_DAYS = 7
 NEWS_OVERFLOW_COUNT = 12
 
 
@@ -118,7 +119,10 @@ def detect_pe_anomaly(item: TickerReport) -> str | None:
     if pe < 0:
         return f"Forward P/E {pe:.1f} is negative — earnings estimate suspect"
     if pe > PE_CEILING:
-        return f"Forward P/E {pe:.0f} above {PE_CEILING:.0f} — feed likely stale"
+        return (
+            f"Forward P/E {pe:.0f} above {PE_CEILING:.0f} — "
+            "very small positive EPS forecast; verify the source basis"
+        )
     return None
 
 
@@ -142,6 +146,32 @@ def detect_stale_data(
     return None
 
 
+def detect_stale_fundamentals(item: TickerReport, anchor_date: date) -> str | None:
+    """Flag cached fundamentals whose source date differs from fresh prices."""
+    if not item.valuation:
+        return None
+    raw_date = item.valuation.metrics.get("fundamentals_as_of_date")
+    if not raw_date:
+        return None
+    try:
+        as_of = date.fromisoformat(str(raw_date)[:10])
+    except ValueError:
+        return "基本面備援資料日期格式無效"
+    age_days = max(0, (anchor_date - as_of).days)
+    if age_days <= STALE_FUNDAMENTALS_DAYS:
+        return None
+    raw_latest = item.valuation.metrics.get("fundamentals_latest_as_of_date")
+    latest_label = str(raw_latest)[:10] if raw_latest else as_of.isoformat()
+    if latest_label != as_of.isoformat():
+        date_label = f"{as_of.isoformat()} 至 {latest_label}"
+    else:
+        date_label = as_of.isoformat()
+    return (
+        f"基本面／估值快取為 {date_label}（最舊 {age_days} 天）；"
+        "價格與技術指標仍採目前日線"
+    )
+
+
 def detect_news_overflow(item: TickerReport) -> str | None:
     """Flag an unusually large article count that may signal failed dedupe."""
     count = len(item.articles)
@@ -151,12 +181,14 @@ def detect_news_overflow(item: TickerReport) -> str | None:
 
 
 def detect_earnings_source_risk(item: TickerReport) -> str | None:
-    """Flag earnings dates that only come from yfinance-style feeds."""
+    """Flag earnings dates that are estimates rather than a known schedule."""
     if not item.earnings:
         return None
     source = (item.earnings.source or "").lower()
     if "yfinance" in source or "yahoo" in source:
-        return "Earnings date from yfinance only — verify with company IR or Nasdaq"
+        return "財報日期僅來自 yfinance 預估；請向公司 IR 或 Nasdaq 確認"
+    if "預估" in item.earnings.source:
+        return "財報日期仍為演算法預估，尚未確認排程"
     return None
 
 
@@ -228,6 +260,7 @@ def confidence(
     add(detect_premarket_label_inconsistency(premarket_move), 10)
     add(detect_google_redirect_source(item), 5)
     add(detect_duplicate_event_articles(item), 5)
+    add(detect_stale_fundamentals(item, anchor_date), 20)
 
     if item.valuation is not None:
         mismatch = detect_market_cap_price_mismatch(item.valuation.metrics, prior_metrics)

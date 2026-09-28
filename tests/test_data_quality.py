@@ -11,6 +11,7 @@ from stock_daily_research.data_quality import (
     detect_price_anomaly,
     detect_price_regime_change,
     detect_stale_data,
+    detect_stale_fundamentals,
 )
 from stock_daily_research.models import (
     NewsArticle,
@@ -90,6 +91,27 @@ def test_detect_stale_data() -> None:
     assert detect_stale_data(fresh.valuation, date(2026, 4, 28)) is None
     old = _item({"last_close": 100.0}, retrieved=datetime(2026, 4, 25, tzinfo=timezone.utc))
     assert detect_stale_data(old.valuation, date(2026, 4, 28)) is not None
+
+
+def test_detect_stale_fundamentals_keeps_price_age_separate() -> None:
+    item = _item(
+        {
+            "last_close": 100.0,
+            "market_cap": 1_000_000_000,
+            "forward_pe": 20.0,
+            "fundamentals_as_of_date": "2026-04-10",
+            "fundamentals_latest_as_of_date": "2026-04-15",
+        },
+        warnings=["Fundamental fallback used: restored dated fields."],
+    )
+
+    flag = detect_stale_fundamentals(item, date(2026, 4, 28))
+    result = confidence(item, date(2026, 4, 28))
+
+    assert flag is not None
+    assert "2026-04-10 至 2026-04-15" in flag
+    assert flag in result["flags"]
+    assert result["score"] == 60
 
 
 def test_detect_news_overflow() -> None:

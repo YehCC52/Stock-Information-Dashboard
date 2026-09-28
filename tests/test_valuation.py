@@ -1,6 +1,7 @@
 from datetime import date, datetime, timezone
 
 import pandas as pd
+import pytest
 
 from stock_daily_research.valuation import (
     coerce_date,
@@ -8,12 +9,304 @@ from stock_daily_research.valuation import (
     compute_right_side_setup_metrics,
     compute_trend_structure_metrics,
     compute_rsi,
+    fetch_coinbase_crypto_price_valuation,
+    fetch_nasdaq_earnings_date,
+    fetch_nasdaq_us_fundamentals,
+    fetch_nasdaq_us_price_valuation,
     fetch_technical_indicators,
     fetch_yfinance_analyst_targets,
     fetch_yfinance_eps_metrics,
+    fetch_yahoo_chart_price_valuation,
     format_metric_value,
     normalize_yfinance_metrics,
 )
+
+
+def test_fetch_yahoo_chart_price_valuation_keeps_technicals_when_metadata_is_down(monkeypatch) -> None:
+    import stock_daily_research.valuation as valuation_mod
+    from stock_daily_research.models import TickerConfig
+
+    timestamps = [int(datetime(2026, 8, day, tzinfo=timezone.utc).timestamp()) for day in range(1, 31)]
+    closes = [100.0 + day for day in range(30)]
+    payload = {
+        "chart": {
+            "result": [{
+                "timestamp": timestamps,
+                "indicators": {
+                    "quote": [{
+                        "open": closes,
+                        "high": [value + 1 for value in closes],
+                        "low": [value - 1 for value in closes],
+                        "close": closes,
+                        "volume": [1_000_000 + day for day in range(30)],
+                    }],
+                    "adjclose": [{"adjclose": closes}],
+                },
+            }],
+        }
+    }
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return payload
+
+    monkeypatch.setattr(valuation_mod.requests, "get", lambda *_args, **_kwargs: FakeResponse())
+    snapshot = fetch_yahoo_chart_price_valuation(
+        TickerConfig(symbol="2330.TW", company_name="台積電", market="twse"),
+        as_of=date(2026, 8, 30),
+    )
+
+    assert snapshot.source == valuation_mod.YAHOO_CHART_PRICE_SOURCE
+    assert snapshot.as_of_date == date(2026, 8, 30)
+    assert snapshot.metrics["last_close"] == 129.0
+    assert snapshot.metrics["previous_close"] == 128.0
+    assert snapshot.metrics["rsi_14"] is not None
+    assert snapshot.metrics["price_history_sessions"] == 30
+    assert snapshot.metrics["market_cap"] is None
+
+
+def test_fetch_nasdaq_us_price_valuation_normalizes_daily_history(monkeypatch) -> None:
+    import stock_daily_research.valuation as valuation_mod
+    from stock_daily_research.models import TickerConfig
+
+    rows = [
+        {
+            "date": "09/23/2026", "close": "$162.20", "volume": "21,238,080",
+            "open": "$167.225", "high": "$169.50", "low": "$161.837",
+        },
+        {
+            "date": "09/22/2026", "close": "$167.33", "volume": "23,855,690",
+            "open": "$167.545", "high": "$171.19", "low": "$167.25",
+        },
+    ]
+    requested: dict[str, object] = {}
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return {"data": {"tradesTable": {"rows": rows}}}
+
+    def fake_get(url, **kwargs):
+        requested["url"] = url
+        requested.update(kwargs)
+        return FakeResponse()
+
+    monkeypatch.setattr(valuation_mod.requests, "get", fake_get)
+    ticker = TickerConfig(symbol="MSTR", company_name="Strategy Inc.", market="us")
+
+    snapshot = fetch_nasdaq_us_price_valuation(ticker, as_of=date(2026, 9, 24))
+
+    assert requested["url"] == valuation_mod.NASDAQ_HISTORY_URL.format(symbol="MSTR")
+    assert requested["params"] == {
+        "assetclass": "stocks",
+        "fromdate": "2024-09-24",
+        "todate": "2026-09-24",
+        "limit": valuation_mod.NASDAQ_HISTORY_LIMIT,
+    }
+    assert snapshot.source == "Nasdaq 公開歷史日線（美股價格備援）"
+    assert snapshot.as_of_date == date(2026, 9, 23)
+    assert snapshot.metrics["last_close"] == 162.20
+    assert snapshot.metrics["previous_close"] == 167.33
+    assert snapshot.metrics["price_history_as_of_date"] == "2026-09-23"
+    assert snapshot.metrics["market_cap"] is None
+
+
+def test_fetch_nasdaq_us_price_valuation_rejects_non_us_tickers(monkeypatch) -> None:
+    import stock_daily_research.valuation as valuation_mod
+    from stock_daily_research.models import TickerConfig
+
+    monkeypatch.setattr(
+        valuation_mod.requests,
+        "get",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not fetch")),
+    )
+
+    with pytest.raises(ValueError, match="US tickers only"):
+        fetch_nasdaq_us_price_valuation(
+            TickerConfig(symbol="2330.TW", company_name="台積電", market="twse"),
+        )
+
+
+def test_fetch_nasdaq_us_fundamentals_normalizes_public_summary_and_eps(monkeypatch) -> None:
+    import stock_daily_research.valuation as valuation_mod
+    from stock_daily_research.models import TickerConfig
+
+    summary_payload = {
+        "data": {
+            "summaryData": {
+                "MarketCap": {"value": "4,902,476,945,600"},
+                "OneYrTarget": {"value": "$335.00"},
+                "Sector": {"value": "Technology"},
+                "Industry": {"value": "Computer Manufacturing"},
+            }
+        }
+    }
+    eps_payload = {
+        "data": {
+            "earningsPerShare": [
+                {"type": "PreviousQuarter", "earnings": "2.00", "consensus": "1.80"},
+                {"type": "PreviousQuarter", "earnings": "2.10", "consensus": "2.00"},
+                {"type": "PreviousQuarter", "earnings": "2.20", "consensus": "2.10"},
+                {"type": "PreviousQuarter", "earnings": "2.30", "consensus": "2.20"},
+                {"type": "UpcomingQuarter", "earnings": None, "consensus": "2.40"},
+                {"type": "UpcomingQuarter", "earnings": None, "consensus": "2.50"},
+                {"type": "UpcomingQuarter", "earnings": None, "consensus": "2.60"},
+                {"type": "UpcomingQuarter", "earnings": None, "consensus": "2.70"},
+            ]
+        }
+    }
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **_kwargs):
+        if url == valuation_mod.NASDAQ_SUMMARY_URL.format(symbol="AAPL"):
+            return FakeResponse(summary_payload)
+        if url == valuation_mod.NASDAQ_EPS_URL.format(symbol="AAPL"):
+            return FakeResponse(eps_payload)
+        raise AssertionError(f"unexpected endpoint: {url}")
+
+    monkeypatch.setattr(valuation_mod.requests, "get", fake_get)
+    snapshot = fetch_nasdaq_us_fundamentals(
+        TickerConfig(symbol="AAPL", company_name="Apple Inc.", market="us"),
+    )
+
+    assert snapshot.source == valuation_mod.NASDAQ_US_FUNDAMENTALS_SOURCE
+    assert snapshot.metrics["market_cap"] == 4_902_476_945_600
+    assert snapshot.metrics["analyst_target_mean"] == 335.0
+    assert snapshot.metrics["sector"] == "Technology"
+    assert snapshot.metrics["ttm_eps"] == 8.6
+    assert snapshot.metrics["forward_eps"] == 10.2
+    assert snapshot.metrics["next_fy_eps"] == 10.2
+    assert snapshot.metrics["latest_reported_eps"] == 2.0
+    assert snapshot.metrics["latest_eps_surprise_pct"] == 11.11
+
+
+def test_nasdaq_eps_metrics_keeps_zero_and_negative_consensus_forecasts() -> None:
+    from stock_daily_research.valuation import _nasdaq_eps_metrics
+
+    metrics = _nasdaq_eps_metrics(
+        {
+            "data": {
+                "earningsPerShare": [
+                    {"type": "UpcomingQuarter", "consensus": "-0.05"},
+                    {"type": "UpcomingQuarter", "consensus": "0.00"},
+                    {"type": "UpcomingQuarter", "consensus": "0.03"},
+                    {"type": "UpcomingQuarter", "consensus": "0.01"},
+                ]
+            }
+        }
+    )
+
+    assert metrics["forward_eps"] == -0.01
+    assert metrics["next_fy_eps"] == -0.01
+
+
+def test_fetch_nasdaq_earnings_date_normalizes_scheduled_event(monkeypatch) -> None:
+    import stock_daily_research.valuation as valuation_mod
+    from stock_daily_research.models import TickerConfig
+
+    payload = {
+        "data": {
+            "announcement": "Earnings announcement* for MU: Sep 30, 2026",
+            "reportText": (
+                "Micron Technology, Inc. Common Stock is expected* to report earnings on "
+                "09/30/2026 after market close. The report will be for the fiscal Quarter "
+                "ending Aug 2026. According to Zacks Investment Research, based on 10 "
+                "analysts' forecasts, the consensus EPS forecast for the quarter is $31.24."
+            ),
+        }
+    }
+    monkeypatch.setattr(valuation_mod, "_nasdaq_get_json", lambda *_args, **_kwargs: payload)
+
+    event = fetch_nasdaq_earnings_date(
+        TickerConfig(symbol="MU", company_name="Micron Technology, Inc.", market="us")
+    )
+
+    assert event.earnings_date == date(2026, 9, 30)
+    assert event.time_of_day == "after_market"
+    assert event.fiscal_quarter == "Aug"
+    assert event.fiscal_year == 2026
+    assert event.eps_estimate == 31.24
+    assert event.source == valuation_mod.NASDAQ_EARNINGS_SCHEDULED_SOURCE
+
+
+def test_fetch_nasdaq_earnings_date_marks_algorithm_date_as_estimated(monkeypatch) -> None:
+    import stock_daily_research.valuation as valuation_mod
+    from stock_daily_research.models import TickerConfig
+
+    payload = {
+        "data": {
+            "announcement": "Earnings announcement* for AAPL: Oct 29, 2026",
+            "reportText": (
+                "Apple Inc. Common Stock is estimated to report earnings on 10/29/2026. "
+                "The upcoming earnings date is derived from an algorithm based on a "
+                "company's historical reporting dates."
+            ),
+        }
+    }
+    monkeypatch.setattr(valuation_mod, "_nasdaq_get_json", lambda *_args, **_kwargs: payload)
+
+    event = fetch_nasdaq_earnings_date(
+        TickerConfig(symbol="AAPL", company_name="Apple Inc.", market="us")
+    )
+
+    assert event.earnings_date == date(2026, 10, 29)
+    assert event.source == valuation_mod.NASDAQ_EARNINGS_ESTIMATED_SOURCE
+
+
+def test_fetch_coinbase_crypto_price_valuation_normalizes_public_ohlcv(monkeypatch) -> None:
+    import stock_daily_research.valuation as valuation_mod
+    from stock_daily_research.models import TickerConfig
+
+    start = int(datetime(2026, 9, 22, tzinfo=timezone.utc).timestamp())
+    payload = [
+        [start, 109_000.0, 111_000.0, 110_000.0, 110_500.0, 100.0],
+        [start + 86_400, 110_000.0, 112_000.0, 110_500.0, 111_500.0, 110.0],
+        [start + 86_400 * 2, 111_000.0, 113_000.0, 111_500.0, 112_500.0, 120.0],
+    ]
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return payload
+
+    requested: list[tuple[str, dict[str, object]]] = []
+
+    def fake_get(url, **kwargs):
+        requested.append((url, kwargs["params"]))
+        return FakeResponse()
+
+    monkeypatch.setattr(valuation_mod.requests, "get", fake_get)
+    snapshot = fetch_coinbase_crypto_price_valuation(
+        TickerConfig(symbol="BTC-USD", company_name="Bitcoin", market="crypto", has_fundamentals=False),
+        as_of=date(2026, 9, 24),
+    )
+
+    assert len(requested) == 3
+    assert all(url == valuation_mod.COINBASE_EXCHANGE_CANDLES_URL.format(product_id="BTC-USD") for url, _ in requested)
+    assert all(params["granularity"] == 86400 for _, params in requested)
+    assert snapshot.source == valuation_mod.COINBASE_CRYPTO_PRICE_SOURCE
+    assert snapshot.as_of_date == date(2026, 9, 24)
+    assert snapshot.metrics["last_close"] == 112_500.0
+    assert snapshot.metrics["previous_close"] == 111_500.0
+    assert snapshot.metrics["market_cap"] is None
+    assert snapshot.metrics["atr_20"] is None
+    assert snapshot.metrics["volume_vs_20d"] is None
 
 
 def test_normalize_yfinance_metrics_maps_known_fields() -> None:

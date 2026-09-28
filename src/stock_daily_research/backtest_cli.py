@@ -5,7 +5,11 @@ import logging
 import sys
 from datetime import date
 
-from .backtest_runner import run_backtest
+from .backtest_runner import (
+    BacktestDataUnavailableError,
+    BacktestSetupError,
+    run_backtest,
+)
 from .models import BacktestSettings
 
 
@@ -24,28 +28,28 @@ def configure_logging() -> None:
 def main() -> None:
     configure_logging()
     parser = argparse.ArgumentParser(
-        description="Run an auditable right-side trading backtest.",
+        description="執行可稽核的右側交易歷史回測。",
     )
     parser.add_argument("--config", default="watchlist.yaml")
-    parser.add_argument("--start", default=None, help="YYYY-MM-DD; default: three years before end.")
-    parser.add_argument("--end", default=None, help="YYYY-MM-DD; default: today.")
+    parser.add_argument("--start", default=None, help="開始日 YYYY-MM-DD；預設為結束日前三年。")
+    parser.add_argument("--end", default=None, help="結束日 YYYY-MM-DD；預設為今天。")
     parser.add_argument(
         "--market",
         action="append",
         choices=("all", "us", "taiwan", "twse", "tpex", "crypto"),
-        help="Repeat to select markets; default: all.",
+        help="選擇市場，可重複使用；預設為全部市場。",
     )
     parser.add_argument(
         "--symbols",
         nargs="*",
         default=None,
-        help="Optional watchlist symbols, separated by spaces or commas.",
+        help="只回測指定觀察標的，以空白或逗號分隔。",
     )
     parser.add_argument("--output-dir", default="reports")
     parser.add_argument("--db", default="data/stock_daily.sqlite3")
-    parser.add_argument("--offline", action="store_true", help="Use SQLite price cache only.")
-    parser.add_argument("--refresh-data", action="store_true", help="Refresh the requested price range.")
-    parser.add_argument("--no-replay-check", action="store_true", help="Skip the second deterministic replay.")
+    parser.add_argument("--offline", action="store_true", help="只使用已建立的 SQLite 行情快取。")
+    parser.add_argument("--refresh-data", action="store_true", help="重新下載指定期間的歷史行情。")
+    parser.add_argument("--no-replay-check", action="store_true", help="略過第二次決定性重播驗證。")
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--risk-per-trade", type=float, default=1.0, help="Percent of current equity.")
     parser.add_argument("--max-positions", type=int, default=8)
@@ -111,20 +115,31 @@ def main() -> None:
             args.crypto_slippage_bps,
         ),
     }
-    artifacts = run_backtest(
-        config_path=args.config,
-        settings=settings,
-        markets=args.market or ("all",),
-        symbols=_symbols(args.symbols),
-        output_dir=args.output_dir,
-        db_path=args.db,
-        offline=args.offline,
-        refresh_data=args.refresh_data,
-        verify_replay=not args.no_replay_check,
-        max_workers=max(1, args.workers),
-        assumption_overrides=overrides,
+    print(
+        f"開始回測：{start_date} 至 {end_date}。"
+        + ("使用離線快取。" if args.offline else "將自動下載缺少的行情並建立快取。"),
+        flush=True,
     )
-    print("")
+    try:
+        artifacts = run_backtest(
+            config_path=args.config,
+            settings=settings,
+            markets=args.market or ("all",),
+            symbols=_symbols(args.symbols),
+            output_dir=args.output_dir,
+            db_path=args.db,
+            offline=args.offline,
+            refresh_data=args.refresh_data,
+            verify_replay=not args.no_replay_check,
+            max_workers=max(1, args.workers),
+            assumption_overrides=overrides,
+        )
+    except (BacktestSetupError, BacktestDataUnavailableError) as exc:
+        print("\n回測未完成。", file=sys.stderr)
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(2) from None
+
+    print("\n回測完成。")
     for market in artifacts.result.markets:
         metrics = market.metrics
         strategy_return = metrics.get("total_return_pct")
@@ -133,12 +148,13 @@ def main() -> None:
             f"{market.label}: "
             f"{_pct(strategy_return)} vs {market.benchmark_symbol} "
             f"{_pct(benchmark_return)}, "
-            f"{metrics.get('trade_count', 0)} trades, "
-            f"max drawdown {_pct(metrics.get('max_drawdown_pct'))}"
+            f"{metrics.get('trade_count', 0)} 筆交易，"
+            f"最大回撤 {_pct(metrics.get('max_drawdown_pct'))}"
         )
-    print(f"HTML: {artifacts.paths['html']}")
-    print(f"Markdown: {artifacts.paths['markdown']}")
-    print(f"JSON: {artifacts.paths['json']}")
+    print(f"HTML 報表：{artifacts.paths['html']}")
+    print(f"Markdown：{artifacts.paths['markdown']}")
+    print(f"稽核 JSON：{artifacts.paths['json']}")
+    print("開啟方式：直接雙擊上方 HTML 報表即可查看。")
     if not artifacts.result.deterministic_replay_passed:
         raise SystemExit(2)
 
