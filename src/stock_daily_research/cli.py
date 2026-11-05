@@ -52,6 +52,11 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--strict-integrity",
+        action="store_true",
+        help="Enforce current-report price coverage gates for scheduled backfills.",
+    )
+    parser.add_argument(
         "--no-taiwan-data",
         action="store_true",
         help="Skip official Taiwan revenue, institutional-flow, futures-position, and market-margin data fetching.",
@@ -85,8 +90,10 @@ def main() -> None:
         import_research_state_path=args.import_research_state,
         history_days=max(7, int(args.history_days)),
         offline=args.offline,
+        strict_integrity=args.strict_integrity,
     )
     print(f"Generated report for {report.report_date.isoformat()} in {report_output_dir(args.output_dir, report.report_date)}")
+    print(f"Daily 重點日記：{report_output_dir(args.output_dir, report.report_date) / (report.report_date.isoformat() + '-daily.html')}")
 
 
 def init_config(config_path: Path) -> None:

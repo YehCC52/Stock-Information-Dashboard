@@ -629,6 +629,7 @@ class TickerReport:
     earnings: EarningsDate | None
     warnings: list[str] = field(default_factory=list)
     taiwan_market: TaiwanMarketSnapshot | None = None
+    last_earnings: EarningsDate | None = None
 
 
 @dataclass(frozen=True)

@@ -32,6 +32,7 @@ from stock_daily_research.storage import (
     load_latest_taiwan_market_stocks,
     load_fresh_valuation_snapshot,
     load_latest_valuation_metrics,
+    load_latest_provenanced_valuation_metrics,
     load_latest_taiwan_market_overview,
     load_latest_taiwan_futures_positions,
     load_latest_taiwan_institutional_market,
@@ -42,6 +43,7 @@ from stock_daily_research.storage import (
     load_post_earnings_reviews,
     save_report,
     save_report_run,
+    save_earnings,
     save_taiwan_market_overview,
     save_valuation,
 )
@@ -354,6 +356,106 @@ def test_load_latest_valuation_metrics_uses_a_separate_latest_value_per_field(tm
 
     assert loaded["market_cap"] == (100_000_000, date(2026, 4, 20), "yfinance")
     assert loaded["forward_eps"] == (6.0, date(2026, 4, 24), "yfinance")
+
+
+def test_load_latest_provenanced_valuation_metrics_keeps_original_field_age(tmp_path: Path) -> None:
+    db_path = tmp_path / "stock.sqlite3"
+    merged_price = ValuationSnapshot(
+        ticker="NVDA",
+        as_of_date=date(2026, 4, 27),
+        source="Nasdaq 公開歷史日線（美股價格備援）",
+        metrics={
+            "last_close": 202.0,
+            "market_cap": 2_900_000_000_000,
+            "forward_eps": 10.0,
+            "fundamentals_as_of_dates": {
+                "market_cap": "2026-04-20",
+                "forward_eps": "2026-04-21",
+            },
+            "fundamentals_sources": {
+                "market_cap": "yfinance",
+                "forward_eps": "Nasdaq 公開摘要與 EPS（美股基本面備援）",
+            },
+        },
+        retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
+    )
+
+    with init_db(db_path) as conn:
+        save_valuation(conn, merged_price)
+        loaded = load_latest_provenanced_valuation_metrics(
+            conn,
+            "NVDA",
+            metric_names=("market_cap", "forward_eps"),
+            before_or_on=date(2026, 4, 28),
+            after_or_on=date(2026, 4, 1),
+            included_sources=(merged_price.source,),
+        )
+
+    assert loaded["market_cap"] == (2_900_000_000_000, date(2026, 4, 20), "yfinance")
+    assert loaded["forward_eps"] == (
+        10.0,
+        date(2026, 4, 21),
+        "Nasdaq 公開摘要與 EPS（美股基本面備援）",
+    )
+
+
+def test_load_latest_valuation_snapshot_combines_same_snapshot_rows_across_retrievals(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "stock.sqlite3"
+    with init_db(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO valuation_snapshots
+            (ticker, as_of_date, source, metric_name, metric_value, retrieved_at)
+            VALUES ('NVDA', '2026-04-28', 'yfinance', 'market_cap', '3000000000000',
+                    '2026-04-28T08:00:00+00:00')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO valuation_snapshots
+            (ticker, as_of_date, source, metric_name, metric_value, retrieved_at)
+            VALUES ('NVDA', '2026-04-28', 'yfinance', 'last_close', '900',
+                    '2026-04-28T09:00:00+00:00')
+            """
+        )
+        loaded = load_latest_valuation_snapshot(
+            conn,
+            "NVDA",
+            before_or_on=date(2026, 4, 28),
+        )
+
+    assert loaded is not None
+    assert loaded.metrics["last_close"] == 900
+    assert loaded.metrics["market_cap"] == 3_000_000_000_000
+    assert loaded.retrieved_at == datetime(2026, 4, 28, 9, 0, tzinfo=timezone.utc)
+
+
+def test_earnings_fallback_respects_historical_knowledge_cutoff(tmp_path: Path) -> None:
+    report_date = date(2026, 4, 28)
+    learned_later = EarningsDate(
+        ticker="NVDA",
+        company_name="NVIDIA Corporation",
+        earnings_date=date(2026, 5, 20),
+        time_of_day="after_market",
+        fiscal_quarter="Q1",
+        fiscal_year=2027,
+        eps_estimate=1.0,
+        revenue_estimate=10.0,
+        source="yfinance",
+        source_retrieved_at=datetime(2026, 5, 1, tzinfo=timezone.utc),
+    )
+    with init_db(tmp_path / "stock.sqlite3") as conn:
+        save_earnings(conn, learned_later)
+        loaded = load_next_earnings_date(
+            conn,
+            "NVDA",
+            on_or_after=report_date,
+            known_on_or_before=report_date,
+        )
+
+    assert loaded is None
 
 
 def test_research_state_export_import_roundtrip(tmp_path: Path) -> None:
@@ -776,7 +878,7 @@ def _earnings_on(ticker: str, when: date) -> EarningsDate:
     return EarningsDate(
         ticker=ticker, company_name=f"{ticker} Inc", earnings_date=when, time_of_day="unknown",
         fiscal_quarter=None, fiscal_year=None, eps_estimate=None, revenue_estimate=None,
-        source="yfinance", source_retrieved_at=datetime.now(timezone.utc),
+        source="yfinance", source_retrieved_at=datetime(2026, 6, 7, tzinfo=timezone.utc),
     )
 
 
@@ -803,6 +905,35 @@ def test_load_next_earnings_date_none_when_empty(tmp_path: Path) -> None:
     with init_db(db_path) as conn:
         result = load_next_earnings_date(conn, "AVGO", on_or_after=date(2026, 6, 8))
     assert result is None
+
+
+def test_earnings_revision_cannot_resurrect_an_older_future_forecast(tmp_path: Path) -> None:
+    from dataclasses import replace
+    with init_db(tmp_path / "stock.sqlite3") as conn:
+        old = replace(_earnings_on("META", date(2026, 10, 29)),
+                      source_retrieved_at=datetime(2026, 8, 24, tzinfo=timezone.utc))
+        revised = replace(old, earnings_date=date(2026, 10, 21),
+                          source="Nasdaq/Zacks 公開財報日曆（已排程）",
+                          source_retrieved_at=datetime(2026, 10, 21, tzinfo=timezone.utc))
+        save_earnings(conn, old)
+        save_earnings(conn, revised)
+        assert load_next_earnings_date(conn, "META", on_or_after=date(2026, 10, 29),
+                                       known_on_or_before=date(2026, 10, 29)) is None
+
+
+def test_newer_earnings_revision_wins_over_an_earlier_upcoming_date(tmp_path: Path) -> None:
+    from dataclasses import replace
+    with init_db(tmp_path / "stock.sqlite3") as conn:
+        old = replace(_earnings_on("AAPL", date(2026, 10, 29)),
+                      source_retrieved_at=datetime(2026, 10, 9, tzinfo=timezone.utc))
+        revised = replace(old, earnings_date=date(2026, 11, 2),
+                          source="Nasdaq/Zacks 公開財報日曆（已排程）",
+                          source_retrieved_at=datetime(2026, 10, 28, tzinfo=timezone.utc))
+        save_earnings(conn, old)
+        save_earnings(conn, revised)
+        loaded = load_next_earnings_date(conn, "AAPL", on_or_after=date(2026, 10, 29),
+                                         known_on_or_before=date(2026, 10, 29))
+        assert loaded == revised
 
 
 def test_load_fresh_valuation_snapshot_requires_last_close(tmp_path) -> None:

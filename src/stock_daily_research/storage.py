@@ -9,6 +9,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .earnings import knowledge_cutoff, latest_schedule, schedule_is_fresh, utc_timestamp, report_earnings_date
+
 from .models import (
     BacktestResult,
     BacktestTrade,
@@ -278,6 +280,24 @@ CREATE TABLE IF NOT EXISTS earnings_dates (
   UNIQUE(ticker, earnings_date, source)
 );
 
+CREATE TABLE IF NOT EXISTS earnings_observations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ticker TEXT NOT NULL,
+  company_name TEXT NOT NULL,
+  earnings_date TEXT,
+  time_of_day TEXT NOT NULL,
+  fiscal_quarter TEXT,
+  fiscal_year INTEGER,
+  eps_estimate REAL,
+  revenue_estimate REAL,
+  source TEXT NOT NULL,
+  source_retrieved_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_earnings_observation_identity
+  ON earnings_observations(ticker, IFNULL(earnings_date, ''), source, source_retrieved_at);
+CREATE INDEX IF NOT EXISTS idx_earnings_observations_ticker
+  ON earnings_observations(ticker, source_retrieved_at);
+
 CREATE TABLE IF NOT EXISTS report_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   report_date TEXT NOT NULL,
@@ -423,6 +443,15 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     _migrate_schema(conn)
     conn.executescript(SCHEMA)
+    # Retain all available old observations before future refreshes replace the
+    # compatibility table's latest row. This migration is additive/idempotent.
+    conn.execute("""
+        INSERT OR IGNORE INTO earnings_observations
+        (ticker, company_name, earnings_date, time_of_day, fiscal_quarter, fiscal_year,
+         eps_estimate, revenue_estimate, source, source_retrieved_at)
+        SELECT ticker, company_name, earnings_date, time_of_day, fiscal_quarter, fiscal_year,
+               eps_estimate, revenue_estimate, source, source_retrieved_at FROM earnings_dates
+    """)
     conn.commit()
     return conn
 
@@ -1264,6 +1293,15 @@ def _load_taiwan_futures_positions(
 def save_earnings(conn: sqlite3.Connection, earnings: EarningsDate) -> None:
     earnings_date = earnings.earnings_date.isoformat() if earnings.earnings_date else None
     conn.execute(
+        """INSERT OR IGNORE INTO earnings_observations
+        (ticker, company_name, earnings_date, time_of_day, fiscal_quarter, fiscal_year,
+         eps_estimate, revenue_estimate, source, source_retrieved_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (earnings.ticker, earnings.company_name, earnings_date, earnings.time_of_day,
+         earnings.fiscal_quarter, earnings.fiscal_year, earnings.eps_estimate,
+         earnings.revenue_estimate, earnings.source, earnings.source_retrieved_at.isoformat()),
+    )
+    conn.execute(
         """
         DELETE FROM earnings_dates
         WHERE ticker = ?
@@ -1298,6 +1336,7 @@ def load_next_earnings_date(
     ticker: str,
     *,
     on_or_after: date,
+    known_on_or_before: date | None = None,
 ) -> EarningsDate | None:
     """Best-known upcoming earnings date for a ticker from prior runs.
 
@@ -1305,32 +1344,44 @@ def load_next_earnings_date(
     estimate must therefore never be returned as a fallback or interpreted as
     a completed earnings event.
     """
-    row = conn.execute(
+    event = load_latest_earnings_schedule(conn, ticker, known_on_or_before=known_on_or_before)
+    if event is None or event.earnings_date < on_or_after or not schedule_is_fresh(event, on_or_after):
+        return None
+    return event
+
+
+def load_latest_earnings_schedule(
+    conn: sqlite3.Connection,
+    ticker: str,
+    *,
+    known_on_or_before: date | None = None,
+    known_at: datetime | None = None,
+    timezone_name: str = "Asia/Taipei",
+) -> EarningsDate | None:
+    """Read the latest evidence, including past dates that supersede estimates."""
+    rows = conn.execute(
         """
         SELECT ticker, company_name, earnings_date, time_of_day, fiscal_quarter,
                fiscal_year, eps_estimate, revenue_estimate, source, source_retrieved_at
-        FROM earnings_dates
-        WHERE ticker = ? AND earnings_date IS NOT NULL AND earnings_date >= ?
-        ORDER BY earnings_date ASC, source_retrieved_at DESC
-        LIMIT 1
+        FROM earnings_observations
+        WHERE ticker = ? AND earnings_date IS NOT NULL
+        ORDER BY source_retrieved_at DESC, id DESC
         """,
-        (ticker, on_or_after.isoformat()),
-    ).fetchone()
-    if row is None:
-        return None
-    (tkr, company, ed, tod, fq, fy, eps, rev, source, retrieved) = row
-    return EarningsDate(
-        ticker=tkr,
-        company_name=company,
-        earnings_date=date.fromisoformat(ed),
-        time_of_day=tod,
-        fiscal_quarter=fq,
-        fiscal_year=fy,
-        eps_estimate=eps,
-        revenue_estimate=rev,
-        source=source,
-        source_retrieved_at=datetime.fromisoformat(retrieved),
-    )
+        (ticker,),
+    ).fetchall()
+    events = []
+    for tkr, company, ed, tod, fq, fy, eps, rev, source, retrieved in rows:
+        try:
+            event = EarningsDate(tkr, company, date.fromisoformat(ed), tod, fq, fy, eps, rev,
+                                 source, datetime.fromisoformat(retrieved))
+        except (ValueError, TypeError):
+            continue
+        if known_on_or_before is not None and utc_timestamp(event.source_retrieved_at) >= knowledge_cutoff(known_on_or_before, timezone_name):
+            continue
+        if known_at is not None and utc_timestamp(event.source_retrieved_at) > utc_timestamp(known_at):
+            continue
+        events.append(event)
+    return latest_schedule(events)
 
 
 def load_latest_valuation_snapshot(
@@ -1341,13 +1392,13 @@ def load_latest_valuation_snapshot(
 ) -> ValuationSnapshot | None:
     row = conn.execute(
         """
-        SELECT as_of_date, source, retrieved_at
+        SELECT as_of_date, source, MAX(retrieved_at) AS latest_retrieved_at
         FROM valuation_snapshots
         WHERE ticker = ?
           AND as_of_date <= ?
           AND metric_value IS NOT NULL
-        GROUP BY as_of_date, source, retrieved_at
-        ORDER BY as_of_date DESC, retrieved_at DESC
+        GROUP BY as_of_date, source
+        ORDER BY as_of_date DESC, latest_retrieved_at DESC
         LIMIT 1
         """,
         (ticker, before_or_on.isoformat()),
@@ -1363,10 +1414,9 @@ def load_latest_valuation_snapshot(
         WHERE ticker = ?
           AND as_of_date = ?
           AND source = ?
-          AND retrieved_at = ?
         ORDER BY metric_name
         """,
-        (ticker, as_of_date_text, source, retrieved_at_text),
+        (ticker, as_of_date_text, source),
     ).fetchall()
     metrics = {name: _coerce_metric_value(value) for name, value in metric_rows}
     return ValuationSnapshot(
@@ -1438,6 +1488,95 @@ def load_latest_valuation_metrics(
     return result
 
 
+def load_latest_provenanced_valuation_metrics(
+    conn: sqlite3.Connection,
+    ticker: str,
+    *,
+    metric_names: list[str] | tuple[str, ...] | set[str],
+    before_or_on: date,
+    after_or_on: date | None = None,
+    included_sources: list[str] | tuple[str, ...] | set[str],
+) -> dict[str, tuple[object, date, str]]:
+    """Return fields copied into a later snapshot with their original provenance.
+
+    Price-only snapshots may contain fundamentals merged from another provider.
+    Their snapshot date is the price date, not proof that the fundamental was
+    refreshed.  Only accept such a value when the same snapshot contains both
+    ``fundamentals_as_of_dates`` and ``fundamentals_sources`` metadata, then
+    apply the age bounds to that original field date.  This allows a valid
+    last-known-good value to survive a later provider outage without resetting
+    its age on every daily price snapshot.
+    """
+    names = tuple(dict.fromkeys(name for name in metric_names if name))
+    sources = tuple(dict.fromkeys(source for source in included_sources if source))
+    if not names or not sources:
+        return {}
+
+    name_placeholders = ", ".join("?" for _ in names)
+    source_placeholders = ", ".join("?" for _ in sources)
+    rows = conn.execute(
+        f"""
+        SELECT value_row.metric_name,
+               value_row.metric_value,
+               dates_row.metric_value,
+               sources_row.metric_value,
+               value_row.as_of_date,
+               value_row.retrieved_at
+        FROM valuation_snapshots AS value_row
+        JOIN valuation_snapshots AS dates_row
+          ON dates_row.ticker = value_row.ticker
+         AND dates_row.as_of_date = value_row.as_of_date
+         AND dates_row.source = value_row.source
+         AND dates_row.metric_name = 'fundamentals_as_of_dates'
+        JOIN valuation_snapshots AS sources_row
+          ON sources_row.ticker = value_row.ticker
+         AND sources_row.as_of_date = value_row.as_of_date
+         AND sources_row.source = value_row.source
+         AND sources_row.metric_name = 'fundamentals_sources'
+        WHERE value_row.ticker = ?
+          AND value_row.metric_name IN ({name_placeholders})
+          AND value_row.source IN ({source_placeholders})
+          AND value_row.metric_value IS NOT NULL
+          AND value_row.as_of_date <= ?
+        ORDER BY value_row.as_of_date DESC, value_row.retrieved_at DESC
+        """,
+        [ticker, *names, *sources, before_or_on.isoformat()],
+    ).fetchall()
+
+    result: dict[str, tuple[object, date, str]] = {}
+    for (
+        metric_name,
+        metric_value,
+        dates_value,
+        sources_value,
+        _snapshot_date,
+        _retrieved_at,
+    ) in rows:
+        name = str(metric_name)
+        if name in result:
+            continue
+        dates = _coerce_metric_value(dates_value)
+        field_sources = _coerce_metric_value(sources_value)
+        if not isinstance(dates, dict) or not isinstance(field_sources, dict):
+            continue
+        raw_date = dates.get(name)
+        raw_source = field_sources.get(name)
+        if not raw_date or not raw_source:
+            continue
+        try:
+            field_date = date.fromisoformat(str(raw_date)[:10])
+        except ValueError:
+            continue
+        if field_date > before_or_on or (after_or_on is not None and field_date < after_or_on):
+            continue
+        result[name] = (
+            _coerce_metric_value(metric_value),
+            field_date,
+            str(raw_source),
+        )
+    return result
+
+
 def load_fresh_valuation_snapshot(
     conn: sqlite3.Connection,
     ticker: str,
@@ -1447,7 +1586,7 @@ def load_fresh_valuation_snapshot(
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
     row = conn.execute(
         """
-        SELECT vs.as_of_date, vs.source, vs.retrieved_at
+        SELECT vs.as_of_date, vs.source, MAX(vs.retrieved_at) AS latest_retrieved_at
         FROM valuation_snapshots AS vs
         WHERE vs.ticker = ?
           AND vs.retrieved_at >= ?
@@ -1457,15 +1596,15 @@ def load_fresh_valuation_snapshot(
               WHERE lc.ticker = vs.ticker
                 AND lc.as_of_date = vs.as_of_date
                 AND lc.source = vs.source
-                AND lc.retrieved_at = vs.retrieved_at
                 AND lc.metric_name = 'last_close'
                 AND lc.metric_value IS NOT NULL
+                AND lc.retrieved_at >= ?
           )
-        GROUP BY vs.as_of_date, vs.source, vs.retrieved_at
-        ORDER BY retrieved_at DESC
+        GROUP BY vs.as_of_date, vs.source
+        ORDER BY latest_retrieved_at DESC
         LIMIT 1
         """,
-        (ticker, cutoff),
+        (ticker, cutoff, cutoff),
     ).fetchone()
     if not row:
         return None
@@ -1473,10 +1612,10 @@ def load_fresh_valuation_snapshot(
     metric_rows = conn.execute(
         """
         SELECT metric_name, metric_value FROM valuation_snapshots
-        WHERE ticker = ? AND as_of_date = ? AND source = ? AND retrieved_at = ?
+        WHERE ticker = ? AND as_of_date = ? AND source = ?
         ORDER BY metric_name
         """,
-        (ticker, as_of_date_text, source, retrieved_at_text),
+        (ticker, as_of_date_text, source),
     ).fetchall()
     metrics = {name: _coerce_metric_value(value) for name, value in metric_rows}
     return ValuationSnapshot(
@@ -2386,7 +2525,9 @@ def _earnings_days(item: Any, anchor: date) -> int | None:
     earnings_date = getattr(earnings, "earnings_date", None)
     if not isinstance(earnings_date, date):
         return None
-    return (earnings_date - anchor).days
+    if earnings_date < anchor:
+        return (earnings_date - anchor).days
+    return (report_earnings_date(item) - anchor).days
 
 
 def _daily_change_pct(item: Any) -> float | None:

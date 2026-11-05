@@ -39,6 +39,11 @@ NASDAQ_US_PRICE_SOURCE = "Nasdaq 公開歷史日線（美股價格備援）"
 NASDAQ_US_FUNDAMENTALS_SOURCE = "Nasdaq 公開摘要與 EPS（美股基本面備援）"
 NASDAQ_EARNINGS_SCHEDULED_SOURCE = "Nasdaq/Zacks 公開財報日曆（已排程）"
 NASDAQ_EARNINGS_ESTIMATED_SOURCE = "Nasdaq/Zacks 公開財報日曆（預估）"
+
+
+class EarningsCalendarUnavailable(ValueError):
+    """The provider explicitly has no next schedule; not a parsing failure."""
+
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 YAHOO_CHART_TIMEOUT = 10
 YAHOO_CHART_PRICE_SOURCE = "Yahoo Finance Chart 公開日線（價格與技術備援）"
@@ -352,22 +357,35 @@ def fetch_nasdaq_earnings_date(ticker: TickerConfig) -> EarningsDate:
     )
     try:
         data = payload["data"]
+        heading = str(data.get("heading") or "")
         announcement = str(data.get("announcement") or "")
         report_text = str(data.get("reportText") or "")
     except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError("Nasdaq earnings date returned an unexpected response") from exc
+    for pattern, text in ((r"^([A-Za-z0-9.^=-]+)\s+Earnings\b", heading),
+                          (r"\bfor\s+([A-Za-z0-9.^=-]+)\s*:", announcement)):
+        identity = re.search(pattern, text, re.I)
+        if identity and identity.group(1).upper() != ticker.symbol.upper():
+            raise ValueError("Nasdaq earnings response ticker does not match the requested ticker")
     earnings_date = _nasdaq_earnings_announcement_date(announcement)
     if earnings_date is None:
-        raise ValueError("Nasdaq earnings date did not include a usable date")
+        raise EarningsCalendarUnavailable("Nasdaq earnings date did not include a usable date")
 
     lowered = report_text.lower()
+    body_match = re.search(r"report earnings on\s+(\d{1,2}/\d{1,2}/\d{4})", report_text, re.I)
+    if body_match and datetime.strptime(body_match.group(1), "%m/%d/%Y").date() != earnings_date:
+        raise ValueError("Nasdaq earnings heading and report text disagree on the date")
+    if not report_text.strip():
+        raise ValueError("Nasdaq earnings date lacks supporting report text")
     if "after market close" in lowered:
         time_of_day = "after_market"
     elif "before market open" in lowered or "before the market opens" in lowered:
         time_of_day = "before_market"
     else:
         time_of_day = "unknown"
-    estimated = "estimated to report" in lowered or "derived from an algorithm" in lowered
+    estimated = any(marker in lowered for marker in (
+        "estimated to report", "derived from an algorithm", "not confirmed", "unconfirmed",
+    ))
     source = NASDAQ_EARNINGS_ESTIMATED_SOURCE if estimated else NASDAQ_EARNINGS_SCHEDULED_SOURCE
 
     fiscal_year = None
@@ -1635,11 +1653,18 @@ def extract_earnings_date(calendar: Any) -> date | None:
 
     if isinstance(calendar, dict):
         value = calendar.get("Earnings Date") or calendar.get("EarningsDate")
+        if isinstance(value, (list, tuple)):
+            dates = {coerce_date(candidate) for candidate in value}
+            dates.discard(None)
+            # Yahoo may return the endpoints of an estimated range. Taking
+            # its first element fabricates a single confirmed reporting day.
+            return next(iter(dates)) if len(dates) == 1 else None
         return coerce_date(value)
 
     try:
         if hasattr(calendar, "loc") and "Earnings Date" in calendar.index:
-            return coerce_date(calendar.loc["Earnings Date"].dropna().iloc[0])
+            values = calendar.loc["Earnings Date"].dropna().tolist()
+            return extract_earnings_date({"Earnings Date": values})
     except Exception:
         return None
 

@@ -112,7 +112,7 @@
     }
 
     * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
+    html { scroll-behavior: smooth; overflow-x: clip; }
     body {
       margin: 0;
       background: var(--bg);
@@ -1314,6 +1314,7 @@
       max-height: 560px;
       max-width: 100%;
     }
+    .valuation-table td.valuation-earnings-cell { min-width: 170px; white-space: nowrap; }
     table {
       width: 100%;
       border-collapse: separate;
@@ -3824,6 +3825,7 @@
       </div>
       <div class="header-right">
         <div class="top-tools" aria-label="Dashboard tools">
+          <a class="tool-button" href="{{ report.report_date.isoformat() }}-daily.html">Daily 重點日記</a>
           <input id="quick-search" class="search-box" type="search" placeholder="搜尋代碼或公司名稱" autocomplete="off" data-i18n="label_search">
           <button id="watchlist-mode-toggle" type="button" class="tool-button" aria-pressed="false" title="只顯示釘選的股票">只看釘選</button>
           <button id="save-to-db" type="button" class="tool-button tool-button-success" title="儲存所有變更到資料庫">💾 保存</button>
@@ -5259,13 +5261,14 @@
       <div class="earnings-row">
         {% for item in earnings_soon %}
         {% set urgency = item.earnings.earnings_date|earnings_urgency %}
+        {% set event_display = item|earnings_display %}
         <a class="earnings-pill {{ urgency }}" data-market="{{ item.ticker.market }}" href="#{{ item.ticker.symbol|ticker_anchor }}">
           <div class="top">
             <span class="symbol">{{ item.ticker.symbol }}</span>
-            <span class="when">{{ item.earnings.earnings_date|days_until }}{% set urgency_label = item.earnings.earnings_date|earnings_urgency_label %}{% if urgency_label %} · {{ urgency_label }}{% endif %}</span>
+            <span class="when" title="{{ event_display.title }}">{{ event_display.label }}</span>
           </div>
           <span class="name">{{ item.ticker.company_name }}</span>
-          <span class="date">{{ item.earnings.earnings_date|date_or_na }} | {{ item.earnings.source }}</span>
+          <span class="date" title="{{ event_display.title }}">{{ event_display.detail }}</span>
         </a>
         {% endfor %}
       </div>
@@ -5399,10 +5402,10 @@
               <td class="num valuation-secondary change change-{{ fh|change_class }}">{{ fh|format_pct }}</td>
               {% endif %}
               {% endfor %}
-              <td class="num">
-                {% if item.earnings and item.earnings.earnings_date %}
-                <span title="{{ item.earnings.earnings_date|date_or_na }}｜{{ item.earnings.source }}">{{ item.earnings.earnings_date|days_until }}</span>
-                {% else %}<span class="muted">N/A</span>{% endif %}
+              {% set event_display = item|earnings_display %}
+              <td class="num valuation-earnings-cell" title="{{ event_display.title }}">
+                <span>{{ event_display.label }}</span>
+                {% if event_display.detail %}<span class="muted" style="display:block;font-size:11px">{{ event_display.detail }}</span>{% endif %}
               </td>
             </tr>
             {% endfor %}
@@ -5539,7 +5542,7 @@
                 {% if research.last_reviewed_at %}{% if research.thesis_state %} | {% endif %}上次檢視 {{ research.last_reviewed_at.date().isoformat() }}{% endif %}
               </div>
               {% endif %}
-              {% if item.earnings and item.earnings.earnings_date %}<div class="countdown" data-countdown="{{ item.earnings.earnings_date.isoformat() }}" data-time-of-day="{{ item.earnings.time_of_day }}" title="{{ item.earnings.earnings_date|date_or_na }}｜{{ item.earnings.source }}"></div>{% endif %}
+              {% if item.earnings and item.earnings.earnings_date %}{% set event_display = item|earnings_display %}<div class="countdown" title="{{ event_display.title }}">{{ event_display.detail }}</div>{% endif %}
             </div>
             <div class="ticker-actions">
               <div class="quick-actions">
@@ -5564,11 +5567,8 @@
           <div class="metrics metrics-compact">
             <div class="metric">
               <span class="metric-label">財報</span>
-              <span class="metric-value"{% if item.earnings and item.earnings.earnings_date %} title="{{ item.earnings.earnings_date|date_or_na }}｜{{ item.earnings.source }}"{% endif %}>
-                {% if item.earnings and item.earnings.earnings_date %}
-                  {{ item.earnings.earnings_date|days_until }}
-                {% else %}N/A{% endif %}
-              </span>
+              {% set event_display = item|earnings_display %}
+              <span class="metric-value" title="{{ event_display.title }}">{{ event_display.label }}</span>
             </div>
             <div class="metric">
               <span class="metric-label">市值</span>
@@ -7606,17 +7606,6 @@
         return bn - an || as.localeCompare(bs);
       }
 
-      function setupCountdowns() {
-        var today = new Date("{{ report.report_date.isoformat() }}T00:00:00");
-        cards.forEach(function (card) {
-          var el = card.querySelector("[data-countdown]");
-          if (!el) return;
-          var target = new Date(el.dataset.countdown + "T00:00:00");
-          var days = Math.round((target - today) / 86400000);
-          var session = { before_market: "開盤前", after_market: "收盤後", during_market: "盤中", unknown: "時間待定" }[el.dataset.timeOfDay] || el.dataset.timeOfDay;
-          el.textContent = days <= 0 ? "今日財報 | " + session : days === 1 ? "明日財報 | " + session : days + "天後財報 | " + session;
-        });
-      }
 
       function setupCollapsers() {
         var newsBtn = document.getElementById("toggle-news");
@@ -8217,7 +8206,6 @@
       setupCompare();
       setupValuationSort();
       setupValuationColumns();
-      setupCountdowns();
       setupCollapsers();
       setupWorkModes();
       setupQuickActions();

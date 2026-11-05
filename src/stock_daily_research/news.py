@@ -173,6 +173,7 @@ class GoogleNewsRssProvider:
         ticker: TickerConfig,
         lookback_days: int,
         max_articles: int,
+        as_of: datetime | None = None,
     ) -> tuple[list[NewsArticle], list[str]]:
         """Return (articles, per-domain warnings).
 
@@ -185,14 +186,27 @@ class GoogleNewsRssProvider:
         articles: list[NewsArticle] = []
         warnings: list[str] = []
         domains = ticker.trusted_news_domains or ticker.default_news_domains
-        min_published_at = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+        now_utc = datetime.now(timezone.utc)
+        max_published_at = (as_of or now_utc).astimezone(timezone.utc)
+        min_published_at = max_published_at - timedelta(days=lookback_days)
+        # Google News' `when:` window is relative to retrieval time. Expand it
+        # for recent historical backfills, then enforce the exact report window
+        # on parsed publication timestamps below.
+        backfill_age_days = max(0, (now_utc.date() - max_published_at.date()).days)
+        query_lookback_days = max(1, lookback_days + backfill_age_days + 1)
         for domain in domains:
             if self._rss_endpoint_unavailable.is_set():
                 warnings.append("Google News RSS 暫時無法連線；略過其餘新聞來源。")
                 break
             try:
                 articles.extend(
-                    self._fetch_for_domain(ticker, domain, lookback_days, min_published_at)
+                    self._fetch_for_domain(
+                        ticker,
+                        domain,
+                        query_lookback_days,
+                        min_published_at,
+                        max_published_at,
+                    )
                 )
             except Exception as exc:
                 logger.warning("News fetch failed for %s (%s)", domain, ticker.symbol, exc_info=True)
@@ -210,6 +224,7 @@ class GoogleNewsRssProvider:
         domain: str,
         lookback_days: int,
         min_published_at: datetime,
+        max_published_at: datetime,
     ) -> list[NewsArticle]:
         query = self._build_query(ticker, domain, lookback_days)
         url = (
@@ -221,7 +236,13 @@ class GoogleNewsRssProvider:
         feed = feedparser.parse(response.content)
         articles: list[NewsArticle] = []
         for entry in feed.entries:
-            article = self._entry_to_article(ticker, domain, entry, min_published_at)
+            article = self._entry_to_article(
+                ticker,
+                domain,
+                entry,
+                min_published_at,
+                max_published_at,
+            )
             if article:
                 articles.append(article)
         return articles
@@ -259,6 +280,7 @@ class GoogleNewsRssProvider:
         domain: str,
         entry: object,
         min_published_at: datetime,
+        max_published_at: datetime | None = None,
     ) -> NewsArticle | None:
         title = unescape(str(getattr(entry, "title", "")).strip())
         url = str(getattr(entry, "link", "")).strip()
@@ -270,7 +292,11 @@ class GoogleNewsRssProvider:
         published_at = parse_feed_datetime(str(getattr(entry, "published", "") or getattr(entry, "updated", "")))
         # Drop undated/unparseable items rather than treating them as fresh — an
         # entry with no usable date must not slip past the lookback window.
-        if published_at is None or published_at < min_published_at:
+        if (
+            published_at is None
+            or published_at < min_published_at
+            or (max_published_at is not None and published_at > max_published_at)
+        ):
             return None
         if not is_relevant_article(ticker, title):
             return None

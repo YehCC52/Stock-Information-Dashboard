@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="stock-daily-version" content="{{ daily.fingerprint }}">
+  <noscript><meta http-equiv="refresh" content="60"></noscript>
+  <title>Daily 重點日記 - {{ daily.report_date }}</title>
+  <style>
+    :root{color-scheme:light dark;--bg:#f4f6f8;--surface:#fff;--text:#172033;--muted:#526075;--line:#dce2e9;--link:#1e5db4}
+    @media(prefers-color-scheme:dark){:root{--bg:#10151d;--surface:#18212c;--text:#e6edf5;--muted:#a8b5c6;--line:#344154;--link:#8fbdff}}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.8 system-ui,-apple-system,sans-serif;overflow-wrap:anywhere}
+    main{max-width:760px;padding:32px 20px;margin:auto}h1{font-size:clamp(24px,5vw,30px);line-height:1.4;margin:0 0 8px}h2{font-size:17px;margin:0 0 12px}
+    p{margin:10px 0}a{color:var(--link);text-underline-offset:3px}a:focus-visible{outline:2px solid var(--link);outline-offset:4px}
+    article{background:var(--surface);padding:22px;margin:20px 0;border:1px solid var(--line);border-radius:10px}.muted{color:var(--muted);font-size:13px}.review-text{white-space:pre-line}ul{padding-left:22px}li{margin:10px 0}nav{display:flex;gap:20px;flex-wrap:wrap}
+    @media(max-width:480px){main{padding:22px 14px}article{padding:18px 16px}}
+    @media print{:root{color-scheme:light;--bg:white;--surface:white;--text:black;--muted:#333;--line:#bbb;--link:black}main{max-width:none;padding:0}article{border:0;padding:0}nav{display:none}}
+  </style>
+</head>
+<body><main>
+  <header><h1>Daily 重點日記 · {{ daily.report_date }}</h1><p class="muted">{{ brief.data_note }}</p></header>
+  <article aria-label="今日重點">
+    {% if brief.review %}<h2>今日解讀</h2><div class="review-text">{{ brief.review }}</div>
+    {% else %}<h2>最新摘要（解讀待更新）</h2><p>{{ brief.conclusion }}</p>
+      {% if brief.points %}<ul>{% for point in brief.points %}<li><a href="{{ point.href }}">{{ point.text }}</a></li>{% endfor %}</ul>{% endif %}
+      <p><strong>下一步：</strong>{{ brief.next_action }}</p>
+      {% if brief.pending %}<p class="muted">報表已更新，閱讀解讀待更新。</p>{% endif %}
+    {% endif %}
+  </article>
+  <nav aria-label="日記導覽"><a href="{{ daily.report_file }}">開啟完整 report</a><a href="{{ daily.report_date }}-daily.md">Markdown 日記</a></nav>
+  <p class="muted">報表產生：{{ daily.generated_label }}</p>
+  <p class="muted">版本 {{ daily.fingerprint[:12] }}{% if brief.review %} · 解讀時間：{{ daily.reviewed_at }}{% endif %}</p>
+  <script>
+  (function () {
+    var loadedAt = Date.now();
+    function refreshLatest() {
+      if (document.visibilityState === 'hidden' || Date.now() - loadedAt < 15000) return;
+      var url = new URL(location.href);
+      url.searchParams.set('refresh', String(Date.now()));
+      location.replace(url.href);
+    }
+    window.addEventListener('focus', refreshLatest);
+    document.addEventListener('visibilitychange', refreshLatest);
+    setInterval(refreshLatest, 60000);
+  })();
+  </script>
+</main></body></html>

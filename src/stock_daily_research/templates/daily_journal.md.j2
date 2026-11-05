@@ -1,0 +1,25 @@
+# Daily 重點日記 - {{ daily.report_date }}
+
+{{ brief.data_note }}
+
+{% if brief.review %}
+## 今日解讀
+
+{{ brief.review }}
+{% else %}
+**{{ brief.conclusion }}**
+
+{% for point in brief.points %}
+- [{{ point.text }}]({{ point.href }})
+{% endfor %}
+
+下一步：{{ brief.next_action }}
+{% if brief.pending %}
+
+報表已更新，閱讀解讀待更新。
+{% endif %}
+{% endif %}
+
+[完整 report]({{ daily.report_file }}) · 報表產生：{{ daily.generated_label }}
+
+<!-- stock-daily-version: {{ daily.fingerprint }} -->

@@ -267,6 +267,26 @@ def test_fetch_nasdaq_earnings_date_marks_algorithm_date_as_estimated(monkeypatc
     assert event.source == valuation_mod.NASDAQ_EARNINGS_ESTIMATED_SOURCE
 
 
+def test_earnings_range_is_not_converted_to_a_confirmed_day() -> None:
+    from stock_daily_research.valuation import extract_earnings_date
+    assert extract_earnings_date({"Earnings Date": [date(2026, 10, 28), date(2026, 10, 29)]}) is None
+    assert extract_earnings_date({"Earnings Date": [date(2026, 10, 28)]}) == date(2026, 10, 28)
+    calendar = pd.DataFrame([[date(2026, 10, 28), date(2026, 10, 29)]], index=["Earnings Date"])
+    assert extract_earnings_date(calendar) is None
+
+
+def test_nasdaq_earnings_rejects_conflicting_heading_and_body(monkeypatch) -> None:
+    import pytest
+    import stock_daily_research.valuation as mod
+    from stock_daily_research.models import TickerConfig
+    monkeypatch.setattr(mod, "_nasdaq_get_json", lambda *a, **kw: {"data": {
+        "announcement": "Earnings announcement* for META: Oct 29, 2026",
+        "reportText": "META is expected to report earnings on 10/21/2026 after market close.",
+    }})
+    with pytest.raises(ValueError, match="disagree"):
+        mod.fetch_nasdaq_earnings_date(TickerConfig(symbol="META", company_name="Meta"))
+
+
 def test_fetch_coinbase_crypto_price_valuation_normalizes_public_ohlcv(monkeypatch) -> None:
     import stock_daily_research.valuation as valuation_mod
     from stock_daily_research.models import TickerConfig

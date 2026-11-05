@@ -117,7 +117,21 @@ Outputs:
 
 - Markdown report: `reports/YYYY/MM/YYYY-MM-DD.md`
 - HTML dashboard: `reports/YYYY/MM/YYYY-MM-DD.html`
+- Daily 入口：`reports/YYYY/MM/YYYY-MM-DD-daily.html` 轉向主檔；同名 `.md` 提供主檔連結，可驗證的 `.json` 保留在此。
+- Daily 唯一閱讀主檔：`daily/YYYY/MM/YYYY-MM-DD-daily.html` 與 `.md`。
 - SQLite database: `data/stock_daily.sqlite3`
+
+每次產生 report 也會產生一分鐘 Daily 日記，可從報表上方「Daily 重點日記」開啟。只保留一句結論、最多三個重點與一個下一步；閱讀解讀目標 150～220 字元，上限 300 字元。完整指標、新聞、各市場清單與來源證據留在 report，日記另顯示資料日期。
+
+使用標準 `reports/YYYY/MM/` 產報時，HTML／Markdown 日記主檔放在 `daily/YYYY/MM/`；報表內原有入口自動轉向這一份，保留通往完整 report 與個股卡片的相對連結。頁尾標示版本與解讀時間，開啟的新版分頁會每分鐘及回到前景時更新。產報與解讀共用發布鎖；僅更新擷取時間會保留解讀，實際證據變動才顯示解讀待更新。
+
+日記的規則整理可離線產生；Codex 每日閱讀後可補上「今日解讀」。解讀會綁定讀過的報表指紋；報表更新後不在日記重複展示舊解讀，僅顯示本版簡短重點；舊文字仍保留在驗證 JSON，待重新閱讀才發布最新解讀。手動發布解讀時，先讀同日完整 report 與 `-daily.json`，記下 `fingerprint`，再執行：
+
+```sh
+.venv/bin/python scripts/update_daily_review.py --date 2026-10-28 --review-file /tmp/daily-review.txt --fingerprint <讀取時的指紋>
+```
+
+Codex 的每日閱讀排程需要電腦開機、應用程式持續執行，並可存取此專案。原有報表排程仍透過 macOS LaunchAgent 執行；補跑與資料不足通知也會同步產生日記。
 
 ## Right-Side Backtest
 
@@ -299,6 +313,14 @@ Troubleshooting:
 ```powershell
 python -m pytest
 ```
+
+修改資料管線或報表後，執行完整驗收（含跨日資料重播與瀏覽器精確比對）：
+
+```sh
+python scripts/check_report_quality.py
+```
+
+需 Node.js、Playwright 與可用的 Chrome／Chromium。瀏覽器缺少或啟動失敗會讓驗收失敗，不會跳過後宣稱通過。完整範圍與限制見 [報表驗收說明](docs/report-validation.md)。
 
 ## Security Notes
 

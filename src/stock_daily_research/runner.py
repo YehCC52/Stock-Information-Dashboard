@@ -8,7 +8,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 from zoneinfo import ZoneInfo
@@ -35,6 +35,7 @@ from .news import GoogleNewsRssProvider
 from .notify import build_daily_summary, build_telegram_notifier
 from .premarket import fetch_overnight_premarket
 from .taiwan_market import MARKET_HISTORY_SESSIONS, TaiwanMarketDataProvider
+from .earnings import schedule_is_fresh
 from .taifex import TaifexInstitutionalProvider
 from .report import (
     derive_portfolio_weights,
@@ -51,8 +52,10 @@ from .storage import (
     init_db,
     load_fresh_valuation_snapshot,
     load_latest_valuation_metrics,
+    load_latest_provenanced_valuation_metrics,
     load_latest_valuation_snapshot,
-    load_next_earnings_date,
+    load_latest_earnings_schedule,
+    save_earnings,
     load_post_earnings_reviews,
     load_report_dates,
     load_fresh_taiwan_futures_positions,
@@ -82,6 +85,7 @@ from .valuation import (
     empty_technical_indicators,
     fetch_coinbase_crypto_price_valuation,
     fetch_nasdaq_earnings_date,
+    EarningsCalendarUnavailable,
     fetch_nasdaq_us_fundamentals,
     fetch_nasdaq_us_price_valuation,
     fetch_yfinance_earnings_date,
@@ -99,9 +103,37 @@ DEFAULT_FETCH_WORKERS = 6
 VALUATION_CACHE_TTL_HOURS = 4
 # A last-known-good valuation can bridge a short provider interruption, but a
 # daily decision report must never present a weeks-old close as today's price.
-# Four calendar days preserves normal US long-weekend coverage while rejecting
-# a genuinely stale snapshot.
-VALUATION_FALLBACK_MAX_AGE_DAYS = 4
+# Count completed expected sessions instead of raw calendar days. A Taiwan
+# holiday followed by a weekend can leave the last legitimate close five
+# calendar days behind even though only one or two sessions need review.
+VALUATION_FALLBACK_MAX_AGE_SESSIONS = 4
+# Verified against the official exchange calendars.  These local dates keep
+# the integrity gate usable when the calendar endpoint is itself unreachable.
+# TWSE: https://www.twse.com.tw/zh/trading/holiday.html
+# NYSE: https://www.nyse.com/trade/hours-calendars
+_TAIWAN_MARKET_HOLIDAYS = frozenset(
+    {
+        date(2026, 9, 25),
+        date(2026, 9, 28),
+        date(2026, 10, 9),
+        date(2026, 10, 26),
+        date(2026, 12, 25),
+    }
+)
+_US_MARKET_HOLIDAYS = frozenset(
+    {
+        date(2026, 1, 1),
+        date(2026, 1, 19),
+        date(2026, 2, 16),
+        date(2026, 4, 3),
+        date(2026, 5, 25),
+        date(2026, 6, 19),
+        date(2026, 7, 3),
+        date(2026, 9, 7),
+        date(2026, 11, 26),
+        date(2026, 12, 25),
+    }
+)
 TAIWAN_OFFICIAL_PRICE_SOURCE = "TWSE/TPEx 官方收盤資料（台股價格備援）"
 _PRICE_ONLY_FALLBACK_SOURCES = frozenset(
     {
@@ -189,6 +221,13 @@ _VALUATION_MAX_RETRIES = 3
 _YAHOO_FINANCE_DNS_HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
 _YAHOO_FINANCE_HEALTH_URL = "https://query1.finance.yahoo.com/v8/finance/chart/SPY"
 _YAHOO_FINANCE_HEALTH_TIMEOUT_SECONDS = 4
+_NASDAQ_FINANCE_DNS_HOST = "api.nasdaq.com"
+_NASDAQ_FINANCE_HEALTH_URL = "https://api.nasdaq.com/api/quote/SPY/summary"
+_NASDAQ_FINANCE_HEALTH_TIMEOUT_SECONDS = 4
+_NASDAQ_FINANCE_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "User-Agent": "Mozilla/5.0 (compatible; StockDailyResearch/1.0)",
+}
 
 
 def _yahoo_finance_available() -> bool:
@@ -216,6 +255,25 @@ def _yahoo_finance_available() -> bool:
         )
     except requests.RequestException:
         logger.info("Yahoo Finance health check failed", exc_info=True)
+        return False
+    return response.status_code == 200
+
+
+def _nasdaq_finance_available() -> bool:
+    """Check Nasdaq independently so a Yahoo outage cannot disable it."""
+    try:
+        socket.getaddrinfo(_NASDAQ_FINANCE_DNS_HOST, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False
+    try:
+        response = requests.get(
+            _NASDAQ_FINANCE_HEALTH_URL,
+            params={"assetclass": "stocks"},
+            headers=_NASDAQ_FINANCE_HEADERS,
+            timeout=_NASDAQ_FINANCE_HEALTH_TIMEOUT_SECONDS,
+        )
+    except requests.RequestException:
+        logger.info("Nasdaq public data health check failed", exc_info=True)
         return False
     return response.status_code == 200
 
@@ -284,8 +342,9 @@ def _report_integrity_findings(
     """Audit market-wide coverage before a current report is published.
 
     A provider outage that blanks an entire market is materially different
-    from one legitimately unavailable analyst field.  The former blocks the
-    overwrite of the last good report; the latter remains an explicit N/A.
+    from one legitimately unavailable technical or analyst field. Only price
+    coverage can block publication: a decision report with dated prices and a
+    clearly marked unavailable RSI is safer than no report at all.
     """
     warnings: list[str] = []
     blockers: list[str] = []
@@ -314,18 +373,46 @@ def _report_integrity_findings(
             if item.valuation is not None
             and _metric_number(item.valuation.metrics.get("market_cap")) is not None
         ]
+        eps_covered = [
+            item for item in companies
+            if item.valuation is not None
+            and any(
+                _metric_number(item.valuation.metrics.get(key)) is not None
+                for key in ("ttm_eps", "forward_eps")
+            )
+        ]
+        target_covered = [
+            item for item in companies
+            if item.valuation is not None
+            and any(
+                _metric_number(item.valuation.metrics.get(key)) is not None
+                for key in ("analyst_target_mean", "analyst_target_median")
+            )
+        ]
 
         price_pct = len(priced) / len(items)
         technical_pct = len(technical) / len(items)
         cap_pct = len(capitalized) / len(companies) if companies else 1.0
-        warnings.append(
-            f"資料完整性檢查 {label}：價格 {len(priced)}/{len(items)}、"
-            f"RSI {len(technical)}/{len(items)}、市值 {len(capitalized)}/{len(companies)}。"
-        )
+        coverage_parts = [
+            f"價格 {len(priced)}/{len(items)}",
+            f"RSI {len(technical)}/{len(items)}",
+            f"市值 {len(capitalized)}/{len(companies)}",
+        ]
+        if market == "us" and companies:
+            coverage_parts.extend(
+                (
+                    f"EPS {len(eps_covered)}/{len(companies)}",
+                    f"分析師目標 {len(target_covered)}/{len(companies)}",
+                )
+            )
+        warnings.append(f"資料完整性檢查 {label}：{'、'.join(coverage_parts)}。")
         if price_pct < 0.90:
             blockers.append(f"{label}價格覆蓋率僅 {price_pct:.0%}")
         if technical_pct < 0.80:
-            blockers.append(f"{label} RSI 覆蓋率僅 {technical_pct:.0%}")
+            warnings.append(
+                f"資料完整性檢查 {label}：RSI 覆蓋率僅 {technical_pct:.0%}；"
+                "價格資料已足，報表照常發布，缺少的技術指標保留 N/A 並於下次更新重試。"
+            )
         if companies and cap_pct < 0.80:
             # Market cap is a fundamental dimension, not a price-safety
             # dimension.  If price and RSI coverage are healthy, publish the
@@ -336,6 +423,19 @@ def _report_integrity_findings(
                 f"資料完整性檢查 {label}：公司市值覆蓋率僅 {cap_pct:.0%}；"
                 "缺少的基本面欄位保留 N/A，待官方估值資料可用後補齊。"
             )
+        if market == "us" and companies:
+            eps_pct = len(eps_covered) / len(companies)
+            target_pct = len(target_covered) / len(companies)
+            if eps_pct < 0.80:
+                warnings.append(
+                    f"資料完整性檢查 US：EPS 覆蓋率僅 {eps_pct:.0%}；"
+                    "缺值保留 N/A，背景排程後續會重試資料來源。"
+                )
+            if target_pct < 0.50:
+                warnings.append(
+                    f"資料完整性檢查 US：分析師目標覆蓋率僅 {target_pct:.0%}；"
+                    "缺值保留 N/A，背景排程後續會重試資料來源。"
+                )
 
         stale = []
         for item in priced:
@@ -344,12 +444,49 @@ def _report_integrity_findings(
             except ValueError:
                 stale.append(item.ticker.symbol)
                 continue
-            if (report_date - price_date).days > VALUATION_FALLBACK_MAX_AGE_DAYS:
+            if (
+                _completed_market_sessions_between(
+                    price_date,
+                    report_date,
+                    market=item.ticker.market,
+                )
+                > VALUATION_FALLBACK_MAX_AGE_SESSIONS
+            ):
                 stale.append(item.ticker.symbol)
         if stale:
             blockers.append(f"{label}有 {len(stale)} 檔價格超過允許時效")
 
     return warnings, blockers
+
+
+def _completed_market_sessions_between(
+    price_date: date,
+    report_date: date,
+    *,
+    market: str,
+) -> int:
+    """Count completed expected sessions after a close and before a report.
+
+    Daily reports run in the morning, so the report date's own session has not
+    completed yet. US and Taiwan use weekdays minus verified exchange holidays;
+    crypto trades daily.
+    """
+    if price_date >= report_date:
+        return 0
+    cursor = price_date + timedelta(days=1)
+    sessions = 0
+    holidays = (
+        _TAIWAN_MARKET_HOLIDAYS
+        if market in {"twse", "tpex"}
+        else _US_MARKET_HOLIDAYS
+        if market == "us"
+        else frozenset()
+    )
+    while cursor < report_date:
+        if market == "crypto" or (cursor.weekday() < 5 and cursor not in holidays):
+            sessions += 1
+        cursor += timedelta(days=1)
+    return sessions
 
 
 def _right_side_history_status(
@@ -384,12 +521,25 @@ def run_daily(
     export_research_state_path: str | Path | None = None,
     history_days: int = 30,
     offline: bool = False,
+    strict_integrity: bool = False,
 ) -> DailyReport:
     load_dotenv()
     config = load_config(config_path)
     zone = ZoneInfo(config.settings.report_timezone)
     generated_at = datetime.now(zone)
     actual_report_date = report_date or generated_at.date()
+    is_current_report = (
+        report_date is None or actual_report_date == generated_at.date()
+    )
+    if is_current_report:
+        news_as_of = generated_at.astimezone(timezone.utc)
+    else:
+        next_report_midnight = datetime.combine(
+            actual_report_date + timedelta(days=1),
+            datetime.min.time(),
+            tzinfo=zone,
+        )
+        news_as_of = next_report_midnight.astimezone(timezone.utc) - timedelta(microseconds=1)
     ticker_symbols = [ticker.symbol for ticker in config.tickers]
 
     global_warnings: list[str] = []
@@ -423,12 +573,15 @@ def run_daily(
     yahoo_finance_available = (
         fetch_valuation and not offline and _yahoo_finance_available()
     )
+    nasdaq_finance_available = (
+        fetch_valuation and not offline and _nasdaq_finance_available()
+    )
     if fetch_valuation and not yahoo_finance_available and not offline:
         global_warnings.append(
             "Yahoo Finance 連線或暫時限流；已略過本次即時全域、估值與盤前更新，"
             "個股將優先顯示最近有效快取。"
         )
-    elif fetch_valuation and not offline:
+    elif fetch_valuation and not offline and is_current_report:
         try:
             market_sentiment = fetch_market_sentiment()
             global_warnings.extend(market_sentiment.warnings)
@@ -449,6 +602,11 @@ def run_daily(
             global_warnings.append(f"Premarket snapshot fetch failed: {exc}")
     elif not fetch_valuation:
         global_warnings.append("Market sentiment skipped because valuation fetching is disabled.")
+    if fetch_valuation and not offline and not nasdaq_finance_available:
+        global_warnings.append(
+            "Nasdaq 公開資料連線暫時不可用；已略過本次 Nasdaq 價格、基本面與財報日曆更新，"
+            "個股將使用保留原始日期的最近有效快取。"
+        )
 
     telegram_notifier = None
     should_notify_telegram = notify_telegram or config.settings.notifications.telegram.enabled
@@ -472,12 +630,19 @@ def run_daily(
 
         news_provider = GoogleNewsRssProvider()
         manual_x_signals = load_manual_x_signals(config.settings.x_signals.manual_file, tickers)
+        if not is_current_report:
+            manual_x_signals = [
+                signal
+                for signal in manual_x_signals
+                if signal.created_at is not None
+                and signal.created_at.astimezone(zone).date() <= actual_report_date
+            ]
         signals_by_ticker: dict[str, list[XSignal]] = defaultdict(list)
         for signal in manual_x_signals:
             signals_by_ticker[signal.ticker].append(signal)
 
         prefetched_valuations: dict[str, object] = {}
-        if fetch_valuation:
+        if fetch_valuation and is_current_report:
             for tc in tickers:
                 cached = load_fresh_valuation_snapshot(
                     conn, tc.symbol, max_age_hours=VALUATION_CACHE_TTL_HOURS
@@ -492,19 +657,19 @@ def run_daily(
                 ):
                     prefetched_valuations[tc.symbol] = cached
 
-        # Only fan out to live earnings/fundamental endpoints after the
-        # bounded Yahoo health check succeeds.  When DNS or the public data
-        # plane is already failing, firing one Nasdaq request per US ticker
-        # multiplies the outage into a long, noisy launchd run.  Price-only
-        # fallbacks remain enabled below and can still use cached/independent
-        # providers without presenting a fabricated value.
-        is_current_report = (
-            report_date is None or actual_report_date == generated_at.date()
-        )
-        allow_live_current_data = (
+        # Gate each provider independently.  A Yahoo outage must not disable
+        # Nasdaq fundamentals, while a failed Nasdaq health check must not fan
+        # out into one slow request per US ticker.
+        allow_live_yahoo_current_data = (
             fetch_valuation
             and not offline
             and yahoo_finance_available
+            and is_current_report
+        )
+        allow_live_nasdaq_current_data = (
+            fetch_valuation
+            and not offline
+            and nasdaq_finance_available
             and is_current_report
         )
         ticker_reports = _fetch_all_tickers(
@@ -512,23 +677,25 @@ def run_daily(
             news_provider=news_provider,
             signals_by_ticker=signals_by_ticker,
             fetch_news=fetch_news and not offline,
-            fetch_valuation=yahoo_finance_available,
-            fetch_nasdaq_price_fallback=fetch_valuation and not offline,
+            fetch_valuation=yahoo_finance_available and is_current_report,
+            fetch_nasdaq_price_fallback=nasdaq_finance_available,
             fetch_coinbase_crypto_price_fallback=fetch_valuation and not offline,
             # A Yahoo health failure already covers the chart endpoint; do
             # not retry it once per Taiwan ticker before using the official
             # TWSE/TPEx fallback below.
             fetch_yahoo_chart_price_fallback=yahoo_finance_available,
-            fetch_nasdaq_fundamental_fallback=allow_live_current_data,
-            fetch_earnings_calendar=allow_live_current_data,
+            fetch_nasdaq_fundamental_fallback=allow_live_nasdaq_current_data,
+            fetch_earnings_calendar=allow_live_yahoo_current_data,
+            fetch_nasdaq_earnings_calendar=allow_live_nasdaq_current_data,
             price_fallback_as_of=actual_report_date,
+            news_as_of=news_as_of,
             lookback_days=config.settings.news.lookback_days,
             max_articles=config.settings.news.max_articles_per_ticker,
             max_workers=max(1, max_workers),
             progress=progress,
             prefetched_valuations=prefetched_valuations,
         )
-        if allow_live_current_data:
+        if allow_live_nasdaq_current_data:
             ticker_reports = _retry_missing_us_fundamentals(
                 ticker_reports,
                 max_workers=max_workers,
@@ -606,6 +773,7 @@ def run_daily(
 
                 try:
                     taiwan_result = TaiwanMarketDataProvider(
+                        include_current_disclosures=is_current_report,
                         include_market_overview=fresh_taiwan_overview is None,
                         include_institutional_market=(
                             len({item.market for item in fresh_taiwan_institutional}) < 2
@@ -779,7 +947,7 @@ def run_daily(
             )
 
         economic_events = []
-        if fetch_macro and not offline and config.settings.macro.enabled:
+        if fetch_macro and not offline and is_current_report and config.settings.macro.enabled:
             macro_result = OfficialMacroCalendarProvider().fetch(
                 report_date=actual_report_date,
                 timezone_name=config.settings.report_timezone,
@@ -795,13 +963,17 @@ def run_daily(
             ticker_reports = _apply_valuation_fallbacks(conn, ticker_reports, actual_report_date)
             ticker_reports = _apply_fundamental_fallbacks(conn, ticker_reports, actual_report_date)
             ticker_reports = _apply_estimate_revision_history(conn, ticker_reports, actual_report_date)
-            ticker_reports = _apply_earnings_fallbacks(conn, ticker_reports, actual_report_date)
+            ticker_reports = _apply_earnings_fallbacks(
+                conn, ticker_reports, actual_report_date,
+                known_at=generated_at if is_current_report else None,
+                timezone_name=config.settings.report_timezone,
+            )
             integrity_warnings, integrity_blockers = _report_integrity_findings(
                 ticker_reports,
                 actual_report_date,
             )
             global_warnings.extend(integrity_warnings)
-            if is_current_report and integrity_blockers:
+            if (is_current_report or strict_integrity) and integrity_blockers:
                 raise RuntimeError(
                     "報表完整性檢查失敗，已停止發布以保留上一份有效報表："
                     + "；".join(integrity_blockers)
@@ -998,7 +1170,9 @@ def _fetch_all_tickers(
     fetch_yahoo_chart_price_fallback: bool = False,
     fetch_nasdaq_fundamental_fallback: bool = False,
     fetch_earnings_calendar: bool = False,
+    fetch_nasdaq_earnings_calendar: bool | None = None,
     price_fallback_as_of: date | None = None,
+    news_as_of: datetime | None = None,
     lookback_days: int,
     max_articles: int,
     max_workers: int,
@@ -1021,7 +1195,9 @@ def _fetch_all_tickers(
             fetch_yahoo_chart_price_fallback=fetch_yahoo_chart_price_fallback,
             fetch_nasdaq_fundamental_fallback=fetch_nasdaq_fundamental_fallback,
             fetch_earnings_calendar=fetch_earnings_calendar,
+            fetch_nasdaq_earnings_calendar=fetch_nasdaq_earnings_calendar,
             price_fallback_as_of=price_fallback_as_of,
+            news_as_of=news_as_of,
             lookback_days=lookback_days,
             max_articles=max_articles,
             cached_valuation=(prefetched_valuations or {}).get(ticker.symbol),
@@ -1136,13 +1312,17 @@ def _apply_valuation_fallbacks(
             continue
 
         fallback_price_date = _valuation_price_date(fallback)
-        age_days = (report_date - fallback_price_date).days
-        if age_days > VALUATION_FALLBACK_MAX_AGE_DAYS:
+        age_sessions = _completed_market_sessions_between(
+            fallback_price_date,
+            report_date,
+            market=item.ticker.market,
+        )
+        if age_sessions > VALUATION_FALLBACK_MAX_AGE_SESSIONS:
             warnings = [
                 *item.warnings,
                 (
                     "估值備援資料已過期：最近價格日 "
-                    f"{fallback_price_date.isoformat()}，距報表日 {age_days} 天；"
+                    f"{fallback_price_date.isoformat()}，已相隔 {age_sessions} 個預期交易日；"
                     "本次不顯示為最新價格。"
                 ),
             ]
@@ -1195,8 +1375,12 @@ def _apply_taiwan_official_price_fallbacks(
         if stock is None:
             result.append(item)
             continue
-        age_days = (report_date - stock.as_of_date).days
-        if age_days > VALUATION_FALLBACK_MAX_AGE_DAYS:
+        age_sessions = _completed_market_sessions_between(
+            stock.as_of_date,
+            report_date,
+            market=item.ticker.market,
+        )
+        if age_sessions > VALUATION_FALLBACK_MAX_AGE_SESSIONS:
             result.append(
                 replace(
                     item,
@@ -1204,7 +1388,7 @@ def _apply_taiwan_official_price_fallbacks(
                         *item.warnings,
                         (
                             "台股官方價格備援資料已過期：最近收盤日 "
-                            f"{stock.as_of_date.isoformat()}，距報表日 {age_days} 天；"
+                            f"{stock.as_of_date.isoformat()}，已相隔 {age_sessions} 個預期交易日；"
                             "本次不顯示為最新價格。"
                         ),
                     ],
@@ -1337,24 +1521,18 @@ def _apply_taiwan_official_valuations(
     return result
 
 
-def _is_price_only_source(source: str) -> bool:
-    return source in _PRICE_ONLY_FALLBACK_SOURCES or source.endswith("（台股官方收盤價格備援）")
-
-
 def _apply_fundamental_fallbacks(
     conn: sqlite3.Connection,
     ticker_reports: list[TickerReport],
     report_date: date,
 ) -> list[TickerReport]:
-    """Restore dated fundamentals beside a fresh price-only fallback snapshot.
+    """Restore dated missing fundamentals beside a usable current price.
 
-    Nasdaq's US price history and the TWSE/TPEx official stock feed are both
-    intentionally limited to price/market-session data.  During a Yahoo
-    outage, a new snapshot can therefore have an accurate close but empty
-    valuation and analyst columns. Recover only *missing* fundamental fields
-    from the recent, last-known-good cache; never copy a historic close,
-    technical indicator, or chart. Each copied field retains source/date
-    metadata for the report and data-quality checks.
+    A price-only fallback or a partial response from a full provider can both
+    have an accurate close with empty valuation and analyst columns. Recover
+    only *missing* fundamental fields from the recent last-known-good cache;
+    never copy a historic close, technical indicator, or chart. Each copied
+    field retains source/date metadata for the report and quality checks.
     """
     result: list[TickerReport] = []
     min_fundamental_date = report_date - timedelta(days=FUNDAMENTAL_FALLBACK_MAX_AGE_DAYS)
@@ -1363,7 +1541,6 @@ def _apply_fundamental_fallbacks(
         valuation = item.valuation
         if (
             valuation is None
-            or not _is_price_only_source(valuation.source)
             or not item.ticker.has_fundamentals
         ):
             result.append(item)
@@ -1375,7 +1552,7 @@ def _apply_fundamental_fallbacks(
             result.append(item)
             continue
         # Keep reported fundamentals (such as market cap and TTM EPS) for a
-        # bounded 45 days, but give forward estimates a tighter 21-day window.
+        # bounded 28 days, but give forward estimates a tighter 21-day window.
         # Otherwise an interrupted provider can leave a visibly old forward
         # P/E in every subsequent daily report.
         regular_missing = [
@@ -1387,31 +1564,41 @@ def _apply_fundamental_fallbacks(
         cached: dict[str, tuple[object, date, str]] = {}
         fallback_options = {
             "before_or_on": report_date,
-            # A previously merged price-only snapshot retains old fields for
-            # same-day reruns, but must never become a falsely fresh source on
-            # a later report date.
+            # Direct values from price-only snapshots are never trusted as
+            # fresh fundamentals. Provenanced merged values are loaded below
+            # using each field's original source and date.
             "excluded_sources": tuple(_PRICE_ONLY_FALLBACK_SOURCES),
         }
-        if regular_missing:
-            cached.update(
-                load_latest_valuation_metrics(
-                    conn,
-                    item.ticker.symbol,
-                    metric_names=regular_missing,
-                    after_or_on=min_fundamental_date,
-                    **fallback_options,
-                )
+        age_groups = (
+            (regular_missing, min_fundamental_date),
+            (forecast_missing, min_forecast_date),
+        )
+        for names, minimum_date in age_groups:
+            if not names:
+                continue
+            direct = load_latest_valuation_metrics(
+                conn,
+                item.ticker.symbol,
+                metric_names=names,
+                after_or_on=minimum_date,
+                **fallback_options,
             )
-        if forecast_missing:
-            cached.update(
-                load_latest_valuation_metrics(
-                    conn,
-                    item.ticker.symbol,
-                    metric_names=forecast_missing,
-                    after_or_on=min_forecast_date,
-                    **fallback_options,
-                )
+            provenanced = load_latest_provenanced_valuation_metrics(
+                conn,
+                item.ticker.symbol,
+                metric_names=names,
+                before_or_on=report_date,
+                after_or_on=minimum_date,
+                included_sources=tuple(_PRICE_ONLY_FALLBACK_SOURCES),
             )
+            for key in names:
+                candidates = [
+                    candidate
+                    for candidate in (direct.get(key), provenanced.get(key))
+                    if candidate is not None
+                ]
+                if candidates:
+                    cached[key] = max(candidates, key=lambda candidate: candidate[1])
         if not cached:
             result.append(item)
             continue
@@ -1427,7 +1614,7 @@ def _apply_fundamental_fallbacks(
             (
                 "Fundamental fallback used: restored "
                 f"{len(filled)} dated fields from {oldest_date or 'cached'} to "
-                f"{newest_date or 'cached'}; price and technicals remain on the current fallback source."
+                f"{newest_date or 'cached'}; price and technicals remain on the current source."
             ),
         ]
         result.append(
@@ -1508,37 +1695,55 @@ def _apply_earnings_fallbacks(
     conn: sqlite3.Connection,
     ticker_reports: list[TickerReport],
     report_date: date,
+    *,
+    known_at: datetime | None = None,
+    timezone_name: str = "Asia/Taipei",
 ) -> list[TickerReport]:
     """Backfill a known earnings date from prior runs when the live fetch is empty."""
     result: list[TickerReport] = []
     for item in ticker_reports:
-        if (
-            item.earnings is not None
-            and item.earnings.earnings_date is not None
-            and item.earnings.earnings_date >= report_date
-        ):
-            result.append(item)
+        if not item.ticker.has_earnings:
+            result.append(replace(item, earnings=None))
             continue
-        fallback = load_next_earnings_date(conn, item.ticker.symbol, on_or_after=report_date)
-        if fallback is None:
-            if item.earnings is not None and item.earnings.earnings_date is not None:
+        if item.earnings is not None and item.earnings.ticker != item.ticker.symbol:
+            item = replace(item, earnings=None, warnings=[
+                *item.warnings, "財報來源代碼不符；已拒絕套用至此標的。",
+            ])
+        if item.earnings is not None and item.earnings.earnings_date is not None:
+            # Preserve revisions even after the event day, so a later outage
+            # cannot revive a superseded future estimate from another source.
+            save_earnings(conn, item.earnings)
+        cached = load_latest_earnings_schedule(
+            conn,
+            item.ticker.symbol,
+            known_on_or_before=report_date,
+            known_at=known_at,
+            timezone_name=timezone_name,
+        )
+        # Resolve only observations inside the same knowledge cutoff. The live
+        # observation was persisted above and must pass that cutoff too.
+        chosen = cached
+        if chosen is None or chosen.earnings_date < report_date or not schedule_is_fresh(chosen, report_date):
+            if chosen is not None:
                 result.append(
                     replace(
                         item,
                         earnings=None,
+                        last_earnings=chosen if chosen.earnings_date < report_date else None,
                         warnings=[
                             *item.warnings,
                             (
-                                f"已捨棄過期的財報預估日 {item.earnings.earnings_date.isoformat()}；"
-                                "沒有已驗證的公布結果或後續日期，故不標示為已公布。"
+                                f"最新財報行程 {chosen.earnings_date.isoformat()}（{chosen.source}）"
+                                "日期已過或來源逾期；下次日期未確認，不回用舊預估。"
+                                "只有公司公布證據才能標示已公布，預估日不標示為已公布。"
                             ),
                         ],
                     )
                 )
             else:
-                result.append(item)
+                result.append(replace(item, earnings=None))
             continue
-        result.append(replace(item, earnings=fallback))
+        result.append(replace(item, earnings=chosen))
     return result
 
 
@@ -1612,7 +1817,9 @@ def _fetch_one_ticker(
     fetch_yahoo_chart_price_fallback: bool = False,
     fetch_nasdaq_fundamental_fallback: bool = False,
     fetch_earnings_calendar: bool = False,
+    fetch_nasdaq_earnings_calendar: bool | None = None,
     price_fallback_as_of: date | None = None,
+    news_as_of: datetime | None = None,
     lookback_days: int,
     max_articles: int,
     cached_valuation: object = None,
@@ -1628,6 +1835,7 @@ def _fetch_one_ticker(
             ticker,
             lookback_days=lookback_days,
             max_articles=max_articles,
+            as_of=news_as_of,
         )
         warnings.extend(news_warnings)
 
@@ -1664,7 +1872,12 @@ def _fetch_one_ticker(
             logger.warning("Yahoo earnings date fetch failed for %s", ticker.symbol, exc_info=True)
             earnings_fetch_failed = True
 
-    if fetch_earnings_calendar and ticker.market == "us" and ticker.has_earnings:
+    should_fetch_nasdaq_earnings = (
+        fetch_earnings_calendar
+        if fetch_nasdaq_earnings_calendar is None
+        else fetch_nasdaq_earnings_calendar
+    )
+    if should_fetch_nasdaq_earnings and ticker.market == "us" and ticker.has_earnings:
         try:
             nasdaq_earnings = fetch_nasdaq_earnings_date(ticker)
             if (
@@ -1679,6 +1892,9 @@ def _fetch_one_ticker(
                     "本次採用 Nasdaq 公開財報日曆。"
                 )
             earnings = nasdaq_earnings
+        except EarningsCalendarUnavailable:
+            logger.info("Nasdaq has no next earnings schedule for %s", ticker.symbol)
+            earnings_fetch_failed = True
         except Exception:
             logger.warning("Nasdaq earnings date fetch failed for %s", ticker.symbol, exc_info=True)
             earnings_fetch_failed = True
@@ -1693,8 +1909,14 @@ def _fetch_one_ticker(
             f"財報預估日 {earnings.earnings_date.isoformat()} 已過期且未取得公布證據；"
             "本次不標示為已公布。"
         )
-        earnings = None
-    elif fetch_earnings_calendar and ticker.has_earnings and earnings is None and earnings_fetch_failed:
+        # Keep the observed schedule until the cache resolver sees it.  The
+        # resolver persists this revision and removes it from upcoming events.
+    elif (
+        (fetch_earnings_calendar or should_fetch_nasdaq_earnings)
+        and ticker.has_earnings
+        and earnings is None
+        and earnings_fetch_failed
+    ):
         warnings.append("財報日期暫時無法取得；不使用過期日期推定已公布。")
 
     if (

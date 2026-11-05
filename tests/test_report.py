@@ -3508,7 +3508,7 @@ def test_pre_earnings_card_within_window_surfaces_estimates() -> None:
     )
     card = pre_earnings_card(report, item)
     assert card is not None
-    assert card["days_until"] == 2
+    assert card["days_until"] == 3  # US 4/30 after-market is Taipei 5/1.
     assert card["eps_estimate"] == 1.25
     assert card["revenue_estimate"] == 44_000_000_000.0
     assert card["eps_revision_30d"] == 3.2
@@ -3534,7 +3534,7 @@ def test_pre_earnings_card_fills_question_slots_from_state() -> None:
     )
     card = pre_earnings_card(report, item)
     assert card is not None
-    assert card["days_until"] == 0
+    assert card["days_until"] == 1  # Taipei's next morning.
     assert card["questions"] == ["Data center growth?", "Margin trajectory?", ""]
 
 
@@ -3864,7 +3864,7 @@ def test_morning_actions_includes_plan_trigger_and_earnings() -> None:
     display_labels = {a["display_label"] for a in actions}
     assert "計畫停損" in display_labels
     assert "財報" in display_labels
-    assert any(a["display_headline"] == "NVDA 今日公布財報" for a in actions)
+    assert any(a["display_headline"] == "NVDA 明日公布財報" for a in actions)
     # stop (rank 6) should sort before earnings (rank 4)
     assert actions[0]["label"] == "Plan stop"
 

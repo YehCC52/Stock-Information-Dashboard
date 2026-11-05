@@ -89,7 +89,7 @@ Market data timestamp: {{ report.premarket.retrieved_at|utc_timestamp }}
 ## Today's Catalysts
 
 {% set cats = report.ticker_reports %}
-{% for item in report.ticker_reports if item.earnings and item.earnings.earnings_date == report.report_date %}
+{% for item in report.ticker_reports if item|earnings_delta == 0 %}
 - {{ item.ticker.symbol }} earnings today ({{ item.earnings.time_of_day }})
 {% else %}
 No watchlist earnings scheduled for today.

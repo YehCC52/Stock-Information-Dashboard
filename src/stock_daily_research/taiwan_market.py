@@ -103,11 +103,13 @@ class TaiwanMarketDataProvider:
         self,
         timeout_seconds: int = _REQUEST_TIMEOUT_SECONDS,
         *,
+        include_current_disclosures: bool = True,
         include_market_overview: bool = True,
         include_institutional_market: bool | None = None,
         include_market_pulse: bool | None = None,
     ) -> None:
         self.timeout_seconds = timeout_seconds
+        self.include_current_disclosures = include_current_disclosures
         self.include_market_overview = include_market_overview
         self.include_institutional_market = (
             include_market_overview
@@ -143,13 +145,15 @@ class TaiwanMarketDataProvider:
         revenue_by_symbol: dict[str, dict[str, object]] = {}
         dividend_by_symbol: dict[str, dict[str, object]] = {}
         flow_by_symbol: dict[str, dict[str, object]] = {}
-        if twse_tickers:
+        if twse_tickers and self.include_current_disclosures:
             revenue_by_symbol.update(self._monthly_revenue(TWSE_MONTHLY_REVENUE_URL, "TWSE", warnings))
             dividend_by_symbol.update(self._cash_dividends(TWSE_DIVIDEND_URL, "TWSE", warnings))
+        if twse_tickers:
             flow_by_symbol.update(self._institutional_flow(report_date, warnings))
-        if tpex_tickers:
+        if tpex_tickers and self.include_current_disclosures:
             revenue_by_symbol.update(self._monthly_revenue(TPEX_MONTHLY_REVENUE_URL, "TPEx", warnings))
             dividend_by_symbol.update(self._cash_dividends(TPEX_DIVIDEND_URL, "TPEx", warnings))
+        if tpex_tickers:
             flow_by_symbol.update(self._tpex_institutional_flow(report_date, warnings))
 
         market_pulse: list[TaiwanMarketPulseSnapshot] = []
@@ -164,10 +168,14 @@ class TaiwanMarketDataProvider:
                 flow_by_symbol=flow_by_symbol,
             )
 
-        valuations = self._official_valuation_snapshots(
-            taiwan_tickers,
-            retrieved_at,
-            warnings,
+        valuations = (
+            self._official_valuation_snapshots(
+                taiwan_tickers,
+                retrieved_at,
+                warnings,
+            )
+            if self.include_current_disclosures
+            else {}
         )
 
         snapshots: dict[str, TaiwanMarketSnapshot] = {}

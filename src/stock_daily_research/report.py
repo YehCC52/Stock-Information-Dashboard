@@ -16,6 +16,7 @@ from .data_quality import confidence as data_quality_confidence
 from .models import TradeFill, TradeJournalEntry
 from .models import DailyReport, MARKET_LABELS, MarketContext, NewsArticle, PositionConfig, PortfolioSettings, PostEarningsReview, PremarketMove, TickerHistoryPoint, TickerReport, TickerResearchState
 from .news import EVENT_LABELS, normalize_title
+from .earnings import schedule_priority, report_earnings_date
 from .valuation import format_metric_value
 
 
@@ -162,6 +163,18 @@ class ReportPaths:
     html: Path
     brief: Path
 
+    @property
+    def daily_markdown(self) -> Path:
+        return self.markdown.with_name(f"{self.markdown.stem}-daily.md")
+
+    @property
+    def daily_html(self) -> Path:
+        return self.html.with_name(f"{self.html.stem}-daily.html")
+
+    @property
+    def daily_context(self) -> Path:
+        return self.html.with_name(f"{self.html.stem}-daily.json")
+
 
 def report_output_dir(output_dir: str | Path, report_date: date) -> Path:
     """Return the year/month archive directory for a daily report."""
@@ -188,6 +201,7 @@ def _build_environment(template_dir: str | Path | None = None, *, autoescape_htm
 
 def render_markdown_report(report: DailyReport, template_dir: str | Path | None = None) -> str:
     env = _build_environment(template_dir)
+    env.filters["earnings_delta"] = lambda item: earnings_delta(item, report.report_date)
     template = env.get_template("daily_report.md.j2")
     return template.render(
         report=report,
@@ -209,6 +223,7 @@ def render_html_report(
     env.filters["earnings_urgency_label"] = lambda value: earnings_urgency_label(value, report.report_date)
     env.filters["days_until"] = lambda value: days_until(value, report.report_date)
     env.filters["earnings_delta"] = lambda item: earnings_delta(item, report.report_date)
+    env.filters["earnings_display"] = lambda item: earnings_display(item, report.report_date)
     env.filters["zh_text"] = zh_text
     env.filters["position_status_label"] = position_status_label
     env.filters["review_status_label"] = review_status_label
@@ -362,6 +377,14 @@ def write_report(
     output_dir: str | Path,
     local_api_token: str = "",
 ) -> ReportPaths:
+    from .publication import report_publication_lock
+    with report_publication_lock(report_output_dir(output_dir, report.report_date), report.report_date):
+        return _write_report_locked(report, output_dir, local_api_token)
+
+
+def _write_report_locked(report: DailyReport, output_dir: str | Path, local_api_token: str) -> ReportPaths:
+    from .daily_journal import prepare_daily_journal, render_daily_artifacts
+
     output_path = report_output_dir(output_dir, report.report_date)
     output_path.mkdir(parents=True, exist_ok=True)
     markdown_path = output_path / f"{report.report_date.isoformat()}.md"
@@ -375,15 +398,22 @@ def write_report(
         ),
         brief_path: portfolio_brief(report),
     }
+    daily = prepare_daily_journal(
+        report, rendered[markdown_path],
+        output_path / f"{report.report_date.isoformat()}-daily-review.json",
+        source_html=rendered[html_path], source_brief=rendered[brief_path],
+    )
+    rendered.update(render_daily_artifacts(daily, output_path))
     _validate_rendered_report(report.report_date, rendered)
 
     staged: dict[Path, Path] = {}
     try:
         for target, content in rendered.items():
+            target.parent.mkdir(parents=True, exist_ok=True)
             descriptor, temporary_name = tempfile.mkstemp(
                 prefix=f".{target.name}.",
                 suffix=".tmp",
-                dir=output_path,
+                dir=target.parent,
             )
             temporary = Path(temporary_name)
             staged[target] = temporary
@@ -400,8 +430,15 @@ def write_report(
     return paths
 
 
-def validate_report_paths(paths: ReportPaths, report_date: date) -> None:
-    """Confirm all three published artifacts are complete and for one date."""
+def validate_report_paths(paths: ReportPaths, report_date: date, *, require_daily: bool = True) -> None:
+    """Confirm report and Daily companion are complete and for one date."""
+    from .publication import report_publication_lock
+    with report_publication_lock(paths.html.parent, report_date, read_only=True):
+        _validate_report_paths_locked(paths, report_date, require_daily=require_daily)
+
+
+def _validate_report_paths_locked(paths: ReportPaths, report_date: date, *, require_daily: bool) -> None:
+    from .daily_journal import validate_daily_artifacts
     contents: dict[Path, str] = {}
     for path in (paths.markdown, paths.html, paths.brief):
         if not path.is_file() or path.stat().st_size == 0:
@@ -411,14 +448,16 @@ def validate_report_paths(paths: ReportPaths, report_date: date) -> None:
         except (OSError, UnicodeError) as exc:
             raise RuntimeError(f"報表產物無法以 UTF-8 讀取：{path}") from exc
     _validate_rendered_report(report_date, contents)
+    if require_daily:
+        validate_daily_artifacts(paths.html.parent, report_date)
 
 
 def _validate_rendered_report(report_date: date, contents: dict[Path, str]) -> None:
     expected_date = report_date.isoformat()
-    by_suffix = {path.suffix: content for path, content in contents.items()}
-    html = by_suffix.get(".html", "")
-    markdown = by_suffix.get(".md", "")
-    brief = by_suffix.get(".txt", "")
+    by_name = {path.name: content for path, content in contents.items()}
+    html = by_name.get(f"{expected_date}.html", "")
+    markdown = by_name.get(f"{expected_date}.md", "")
+    brief = by_name.get(f"{expected_date}-brief.txt", "")
     failures: list[str] = []
     if not html.lower().startswith("<!doctype html>") or "</html>" not in html.lower():
         failures.append("HTML 結構不完整")
@@ -1515,7 +1554,7 @@ def earnings_soon(report: DailyReport, days: int = 7) -> list[TickerReport]:
     for item in report.ticker_reports:
         if not item.earnings or not item.earnings.earnings_date:
             continue
-        days_until = (item.earnings.earnings_date - report.report_date).days
+        days_until = earnings_delta(item, report.report_date)
         if 0 <= days_until <= days:
             result.append(item)
     return sorted(result, key=lambda item: item.earnings.earnings_date if item.earnings else date.max)
@@ -1870,7 +1909,38 @@ def days_until(value: object, anchor: date) -> str:
 def earnings_delta(item: TickerReport, anchor: date) -> int | None:
     if not item.earnings or not isinstance(item.earnings.earnings_date, date):
         return None
-    return (item.earnings.earnings_date - anchor).days
+    if item.earnings.earnings_date < anchor:
+        return (item.earnings.earnings_date - anchor).days
+    return (report_earnings_date(item) - anchor).days
+
+
+def earnings_display(item: TickerReport, anchor: date) -> dict[str, str]:
+    """Show the source's actual market date instead of an ambiguous 'today'."""
+    event = item.earnings
+    if not item.ticker.has_earnings:
+        return {"label": "不適用", "detail": "", "title": "此資產不適用公司財報日曆"}
+    if event is None or event.earnings_date is None:
+        warnings = [w for w in item.warnings if "財報" in w]
+        previous = item.last_earnings
+        if previous is not None and previous.earnings_date is not None:
+            verified = schedule_priority(previous) >= 3 and "已公布" in previous.source
+            label = f"{previous.earnings_date:%m/%d} {'已公布' if verified else '行程已過'}"
+            title = f"{previous.earnings_date.isoformat()}｜{previous.source}｜下次日期未確認"
+            return {"label": label, "detail": "下次未確認", "title": title}
+        return {"label": "下次未確認", "detail": "", "title": "；".join(warnings) or "尚無可驗證的下次財報日期"}
+    when = event.earnings_date
+    session = {"after_market": "盤後", "before_market": "盤前", "during_market": "盤中"}.get(event.time_of_day, "時間待定")
+    zone_label = "美東" if item.ticker.market == "us" else "台北"
+    label = f"{when:%m/%d} {zone_label}{session}"
+    status = "已排程" if schedule_priority(event) >= 2 else "預估・未確認"
+    detail = status
+    if when < anchor:
+        detail = "日期已過・結果待核實"
+    elif item.ticker.market == "us" and event.time_of_day == "after_market":
+        # A session is a window, not an exact release time. Do not invent one.
+        detail = f"台北 {when + timedelta(days=1):%m/%d} 清晨 · {status}"
+    title = f"{when.isoformat()} {zone_label}{session}｜{detail}｜{event.source}｜來源擷取 {event.source_retrieved_at.isoformat()}"
+    return {"label": label, "detail": detail, "title": title}
 
 
 def earnings_urgency(value: object, anchor: date) -> str:
@@ -2334,7 +2404,7 @@ def earnings_action(item: TickerReport, anchor: date) -> str | None:
     """
     if not item.earnings or not isinstance(item.earnings.earnings_date, date):
         return None
-    delta = (item.earnings.earnings_date - anchor).days
+    delta = earnings_delta(item, anchor)
     rsi = None
     if item.valuation:
         rsi = _as_float(item.valuation.metrics.get("rsi_14"))
@@ -2964,7 +3034,7 @@ def stock_health_diagnostic(
             risk_score -= 10
             risk_evidence.append("估值容錯空間偏低")
         if item.earnings and item.earnings.earnings_date:
-            earnings_days = (item.earnings.earnings_date - anchor).days
+            earnings_days = earnings_delta(item, anchor)
             if 0 <= earnings_days <= 3:
                 risk_score -= 12
                 risk_evidence.append(f"財報事件剩 {earnings_days} 天")
@@ -6385,7 +6455,7 @@ def todays_catalysts(report: DailyReport) -> dict[str, list[object]]:
         "post_earnings": [],
     }
     for item in report.ticker_reports:
-        if not item.earnings or item.earnings.earnings_date != report.report_date:
+        if not item.earnings or earnings_delta(item, report.report_date) != 0:
             continue
         bucket = item.earnings.time_of_day
         if bucket not in ("before_market", "after_market", "during_market"):
@@ -7489,7 +7559,7 @@ def portfolio_impact_summary(report: DailyReport) -> dict[str, object]:
 
         delta = None
         if tr.earnings and tr.earnings.earnings_date:
-            delta = (tr.earnings.earnings_date - anchor).days
+            delta = earnings_delta(tr, anchor)
         event_soon = isinstance(delta, int) and 0 <= delta <= 3
 
         thesis_risk = (
@@ -8378,7 +8448,7 @@ def hero_items(report: DailyReport) -> list[dict[str, object]]:
     earnings_by_day: dict[int, list[TickerReport]] = {}
     for tr in report.ticker_reports:
         if tr.earnings and tr.earnings.earnings_date:
-            delta = (tr.earnings.earnings_date - anchor).days
+            delta = earnings_delta(tr, anchor)
             if 0 <= delta <= 3:
                 earnings_by_day.setdefault(delta, []).append(tr)
 
@@ -8846,7 +8916,7 @@ def rule_alerts(report: DailyReport) -> list[dict[str, object]]:
                 tone = "danger"
 
         if earnings_soon_flag:
-            when = days_until(tr.earnings.earnings_date, report.report_date)
+            when = days_until(report_earnings_date(tr), report.report_date)
             if delta is not None and delta <= 1:
                 add(f"earnings {when}", "Review guidance, valuation, and recent news before the print.", signal_tone="danger", signal_rank=5)
             elif high_pe is not None or highest_news >= 1.0 or not tr.articles:
@@ -8865,7 +8935,7 @@ def rule_alerts(report: DailyReport) -> list[dict[str, object]]:
                 add("high multiple but EPS revisions up", f"FY1 EPS revision +{eps_revision:.1f}% over 30D.", signal_rank=2)
 
         if earnings_soon_flag and not tr.articles:
-            add("no trusted news", f"{days_until(tr.earnings.earnings_date, report.report_date)}; verify company and source updates.", signal_rank=2)
+            add("no trusted news", f"{days_until(report_earnings_date(tr), report.report_date)}; verify company and source updates.", signal_rank=2)
 
         if earnings_soon_flag and highest_news >= 1.0:
             signal = "heavy news flow" if len(tr.articles) >= 4 else "top-tier news"
@@ -9163,7 +9233,7 @@ def morning_actions(report: DailyReport) -> list[dict[str, object]]:
 
         delta = earnings_delta(tr, report.report_date)
         if delta is not None and 0 <= delta <= 1:
-            when = days_until(tr.earnings.earnings_date, report.report_date) if tr.earnings else "soon"
+            when = days_until(report_earnings_date(tr), report.report_date) if tr.earnings else "soon"
             tone = "danger" if delta == 0 else "warn"
             display_when = "今日" if delta == 0 else "明日"
             add(
@@ -9461,7 +9531,7 @@ def ticker_insights(item: TickerReport, anchor: date, *, benchmarks: dict[str, f
     quality: list[str] = []
 
     if item.earnings and item.earnings.earnings_date:
-        delta = (item.earnings.earnings_date - anchor).days
+        delta = earnings_delta(item, anchor)
         if 0 <= delta <= 7:
             when = "today" if delta == 0 else "tomorrow" if delta == 1 else f"in {delta}d"
             setup.append(f"Earnings {when}")
@@ -9574,7 +9644,7 @@ def card_state(item: TickerReport, anchor: date) -> str:
     can stand on its own without diluting hot.
     """
     if item.earnings and item.earnings.earnings_date:
-        delta = (item.earnings.earnings_date - anchor).days
+        delta = earnings_delta(item, anchor)
         if delta == 0:
             return "hot"
     top_news_count = sum(1 for a in item.articles if a.importance_score >= 1.0)
@@ -9585,7 +9655,7 @@ def card_state(item: TickerReport, anchor: date) -> str:
     if item.articles or (
         item.earnings
         and item.earnings.earnings_date
-        and 0 <= (item.earnings.earnings_date - anchor).days <= 7
+        and 0 <= earnings_delta(item, anchor) <= 7
     ):
         return "warm"
     return "quiet"

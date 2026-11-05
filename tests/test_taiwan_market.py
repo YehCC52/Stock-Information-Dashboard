@@ -35,6 +35,39 @@ def _u(*points: str) -> str:
     return "".join(chr(int(point, 16)) for point in points)
 
 
+def test_historical_provider_skips_current_only_disclosures(monkeypatch) -> None:
+    provider = TaiwanMarketDataProvider(
+        include_current_disclosures=False,
+        include_market_overview=False,
+        include_institutional_market=False,
+        include_market_pulse=False,
+    )
+    ticker = TickerConfig(
+        symbol="2330.TW",
+        company_name="台積電",
+        market="twse",
+        currency="TWD",
+    )
+    for method_name in (
+        "_monthly_revenue",
+        "_cash_dividends",
+        "_official_valuation_snapshots",
+    ):
+        monkeypatch.setattr(
+            provider,
+            method_name,
+            lambda *_args, _method=method_name, **_kwargs: (_ for _ in ()).throw(
+                AssertionError(f"historical report must not call {_method}")
+            ),
+        )
+    monkeypatch.setattr(provider, "_institutional_flow", lambda *_args, **_kwargs: {})
+
+    result = provider.fetch([ticker], date(2026, 4, 28))
+
+    assert result.valuations == {}
+    assert result.snapshots == {}
+
+
 def test_provider_normalizes_official_taiwan_disclosures(monkeypatch) -> None:
     provider = TaiwanMarketDataProvider(include_market_overview=False)
     code = _u("516c", "53f8", "4ee3", "865f")

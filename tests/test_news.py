@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import requests
 
@@ -199,7 +200,7 @@ def test_fetch_for_ticker_isolates_per_domain_failures(monkeypatch) -> None:
         importance_score=1.2,
     )
 
-    def fake_fetch(self, t, domain, lookback_days, min_published_at):
+    def fake_fetch(self, t, domain, lookback_days, min_published_at, max_published_at):
         if domain == "bad.com":
             raise RuntimeError("boom")
         return [good_article]
@@ -210,6 +211,32 @@ def test_fetch_for_ticker_isolates_per_domain_failures(monkeypatch) -> None:
 
     assert articles == [good_article]
     assert any("bad.com" in warning for warning in warnings)
+
+
+def test_historical_news_window_rejects_articles_after_report_cutoff() -> None:
+    ticker = TickerConfig(
+        symbol="NVDA",
+        company_name="NVIDIA Corporation",
+        aliases=["Nvidia"],
+    )
+    provider = GoogleNewsRssProvider()
+    minimum = datetime(2026, 9, 30, 16, 0, tzinfo=timezone.utc)
+    cutoff = datetime(2026, 10, 3, 15, 59, 59, tzinfo=timezone.utc)
+    after_cutoff = SimpleNamespace(
+        title="Nvidia announces weekend AI chip update",
+        link="https://reuters.com/technology/nvidia-weekend-update",
+        summary="",
+        published="Sun, 04 Oct 2026 02:00:00 GMT",
+        source=SimpleNamespace(title="Reuters"),
+    )
+
+    assert provider._entry_to_article(
+        ticker,
+        "reuters.com",
+        after_cutoff,
+        minimum,
+        cutoff,
+    ) is None
 
 
 def test_news_dns_failure_trips_shared_circuit_breaker(monkeypatch) -> None:

@@ -225,6 +225,7 @@ __marimo__/
 data/*.sqlite3
 data/macro_events_cache.json
 reports/
+daily/
 data/yfinance_cache/
 
 # Personal research & portfolio data (do not commit)

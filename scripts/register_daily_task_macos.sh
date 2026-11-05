@@ -67,6 +67,8 @@ cat > "$PLIST_PATH" <<PLIST
   <string>$PROJECT_ROOT</string>
   <key>RunAtLoad</key>
   <true/>
+  <key>StartInterval</key>
+  <integer>1800</integer>
   <key>StartCalendarInterval</key>
   <array>
     <dict>
@@ -100,7 +102,7 @@ chmod 600 "$PLIST_PATH"
 /usr/bin/plutil -lint "$PLIST_PATH"
 /bin/launchctl bootstrap "$USER_DOMAIN" "$PLIST_PATH"
 
-print "已安裝 $LABEL：登入／載入時先檢查，每天 $TIME_OF_DAY 執行，並於 30、60 分鐘後自動補跑。"
-print "成功報表會先檢查三個產物；完整資料失敗時會改用有日期的最近有效快取。"
+print "已安裝 $LABEL：登入／載入時先檢查，之後每 30 分鐘補檢；每天 $TIME_OF_DAY 執行，並於 30、60 分鐘後自動補跑。"
+print "成功報表會檢查完整 report 與 Daily 日記；完整資料失敗時會改用有日期的最近有效快取。"
 print "日誌：$LOG_DIR/launchd-daily.log"
 print "狀態：/bin/launchctl print $USER_DOMAIN/$LABEL"
