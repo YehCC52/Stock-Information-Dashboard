@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
+from stock_daily_research.market_sessions import is_market_session
 from stock_daily_research.models import (
     DailyReport,
     EconomicEvent,
@@ -87,6 +88,52 @@ from stock_daily_research.report import (
 )
 
 
+_ESTIMATE_PERIODS = {
+    "forward_eps": "NTM",
+    "forward_pe": "NTM",
+    "next_fy_eps": "NEXT_FY",
+    "next_fy_revenue": "NEXT_FY",
+    "eps_growth_pct": "NEXT_FY_VS_CURRENT_FY",
+    "revenue_growth_pct": "NEXT_FY_VS_CURRENT_FY",
+    "fy1_eps_revision_30d": "NEXT_FY",
+    "fy1_eps_revision_up_30d": "NEXT_FY",
+    "fy1_eps_revision_down_30d": "NEXT_FY",
+    "fy1_revenue_revision_30d": "NEXT_FY",
+    "next_q_revenue": "NEXT_QUARTER",
+    "next_q_revenue_growth_pct": "NEXT_QUARTER",
+    "next_q_revenue_revision_30d": "NEXT_QUARTER",
+}
+
+
+def _verified_estimates(metrics: dict) -> dict:
+    """Synthetic positive fixtures declare each estimate's actual period."""
+    return {
+        "period_schema_version": 1,
+        "metric_periods": dict(_ESTIMATE_PERIODS),
+        **metrics,
+    }
+
+
+def _session_dates(end: date, count: int, market: str = "us") -> list[str]:
+    dates = []
+    cursor = end
+    while len(dates) < count:
+        if is_market_session(cursor, market):
+            dates.append(cursor.isoformat())
+        cursor -= timedelta(days=1)
+    return list(reversed(dates))
+
+
+def _completed_price_metrics(metrics: dict, price_date: date) -> dict:
+    return {
+        "technical_history_version": 4,
+        "price_history_as_of_date": price_date.isoformat(),
+        "price_basis": "completed_daily_close",
+        "price_history_complete": True,
+        **metrics,
+    }
+
+
 def test_render_markdown_report_includes_all_sections() -> None:
     report = _sample_report()
 
@@ -131,13 +178,13 @@ def test_render_html_report_includes_visual_sections() -> None:
     assert "盤前公布財報" in output
     assert "FOMC 利率決策" in output
     assert "估值快照" in output
-    assert "EPS（TTM→FY1）" in output
+    assert "EPS（TTM／預估期間）" in output
 
-    assert "4.20 → 5.10" in output
-    assert "預估 +21.40%" in output
+    assert "TTM 4.20／下一財年 5.10" in output
+    assert "下一財年較本年預估 +21.40%" in output
     assert "TTM EPS" in output
-    assert "FY1 EPS 修正 30D" in output
-    assert "FY1 營收修正 30D" in output
+    assert "下一財年 EPS 修正 30D" in output
+    assert "下一財年營收修正 30D" in output
     assert "下季營收修正 30D" in output
     assert "持股總覽" in output
     assert "持股貢獻明細" in output
@@ -956,14 +1003,14 @@ def test_relative_strength_computes_spread_vs_benchmarks() -> None:
     assert any("+6.2%" in p for p in phrases)
 
 
-def _score_item(metrics: dict) -> TickerReport:
+def _score_item(metrics: dict, *, price_date: date = date(2026, 5, 11)) -> TickerReport:
     return TickerReport(
         ticker=TickerConfig(symbol="X", company_name="X Inc"),
         articles=[], x_signals=[], earnings=None,
         valuation=ValuationSnapshot(
-            ticker="X", as_of_date=date(2026, 5, 12), source="yfinance",
-            metrics=metrics,
-            retrieved_at=datetime(2026, 5, 12, tzinfo=timezone.utc),
+            ticker="X", as_of_date=price_date + timedelta(days=1), source="yfinance",
+            metrics=_completed_price_metrics(_verified_estimates(metrics), price_date),
+            retrieved_at=datetime.combine(price_date + timedelta(days=1), datetime.min.time(), timezone.utc),
         ),
     )
 
@@ -1188,7 +1235,7 @@ def _framework_item(
         "return_20d": (closes[-1] - closes[0]) / closes[0] * 100.0,
         "rsi_14": 55.0,
         "fifty_two_week_high": max(highs) * 1.1,
-        "chart_dates_60": [f"2026-06-{index + 1:02d}" for index in range(count)],
+        "chart_dates_60": _session_dates(date(2026, 6, 18), count),
         "chart_close_60": closes,
         "chart_high_60": highs,
         "chart_low_60": lows,
@@ -1197,7 +1244,7 @@ def _framework_item(
         "chart_sma60_60": [sum(closes[:index + 1]) / (index + 1) for index in range(count)],
     }
     metrics.update(overrides)
-    return _score_item(metrics)
+    return _score_item(metrics, price_date=date(2026, 6, 18))
 
 
 def _demand_breakout_item() -> TickerReport:
@@ -1884,7 +1931,7 @@ def test_eps_power_summary_labels_growth_and_revisions() -> None:
         articles=[], x_signals=[], earnings=None,
         valuation=ValuationSnapshot(
             ticker="X", as_of_date=date(2026, 4, 28), source="yfinance",
-            metrics={"ttm_eps": 5.0, "next_fy_eps": 6.0, "eps_growth_pct": 20.0, "fy1_eps_revision_30d": 2.5},
+            metrics=_verified_estimates({"ttm_eps": 5.0, "next_fy_eps": 6.0, "eps_growth_pct": 20.0, "fy1_eps_revision_30d": 2.5}),
             retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
         ),
     )
@@ -1901,7 +1948,7 @@ def test_eps_outlook_shows_growth_and_handles_negative_base() -> None:
         articles=[], x_signals=[], earnings=None,
         valuation=ValuationSnapshot(
             ticker="X", as_of_date=date(2026, 4, 28), source="yfinance",
-            metrics={"ttm_eps": 5.0, "next_fy_eps": 6.0, "eps_growth_pct": 20.0},
+            metrics=_verified_estimates({"ttm_eps": 5.0, "next_fy_eps": 6.0, "eps_growth_pct": 20.0}),
             retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
         ),
     )
@@ -1916,10 +1963,11 @@ def test_eps_outlook_shows_growth_and_handles_negative_base() -> None:
         ),
     ))
 
-    assert outlook["value_label"] == "5.00 → 6.00"
-    assert outlook["signal_label"] == "預估 +20.00%"
+    assert outlook["value_label"] == "TTM 5.00／下一財年 6.00"
+    assert outlook["signal_label"] == "下一財年較本年預估 +20.00%"
     assert outlook["growth"] == 20.0
-    assert turnaround["signal_label"] == "預估轉盈"
+    assert turnaround["value_label"] == "TTM -1.00"
+    assert turnaround["signal_label"] == "TTM 虧損"
     assert turnaround["growth"] is None
 
 
@@ -2260,7 +2308,7 @@ def test_todays_focus_combines_alerts_premarket_and_positions() -> None:
         x_signals=[],
         valuation=ValuationSnapshot(
             ticker="NVDA", as_of_date=today, source="yfinance",
-            metrics={"last_close": 110.0, "previous_close": 100.0, "rsi_14": 75.0, "trailing_pe": 130.0, "fy1_eps_revision_30d": -2.0},
+            metrics=_completed_price_metrics(_verified_estimates({"last_close": 110.0, "previous_close": 100.0, "rsi_14": 75.0, "trailing_pe": 130.0, "fy1_eps_revision_30d": -2.0}), date(2026, 4, 27)),
             retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
         ),
         earnings=earnings,
@@ -2297,7 +2345,7 @@ def test_capital_allocation_queue_grades_trade_actions() -> None:
                 ticker=symbol,
                 as_of_date=today,
                 source="yfinance",
-                metrics=metrics,
+                metrics=_completed_price_metrics(_verified_estimates(metrics), date(2026, 4, 27)),
                 retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
             ),
             earnings=earnings,
@@ -3082,7 +3130,7 @@ def _sample_report() -> DailyReport:
                     ticker="NVDA",
                     as_of_date=date(2026, 4, 28),
                     source="yfinance",
-                    metrics={
+                    metrics=_completed_price_metrics(_verified_estimates({
                         "market_cap": 5_260_000_000_000,
                         "trailing_pe": 44.21,
                         "forward_pe": 32.0,
@@ -3101,7 +3149,7 @@ def _sample_report() -> DailyReport:
                         "gap_percent": 3.5,
                         "atr_20_percent": 2.4,
                         "move_vs_atr": 1.2,
-                    },
+                    }), date(2026, 4, 27)),
                     retrieved_at=datetime(2026, 4, 28, 7, 0, tzinfo=timezone.utc),
                 ),
                 earnings=None,
@@ -3503,8 +3551,8 @@ def _pre_earnings_report(earnings_date, *, metrics=None, questions=None):
 def test_pre_earnings_card_within_window_surfaces_estimates() -> None:
     report, item = _pre_earnings_report(
         date(2026, 4, 30),
-        metrics={"fy1_eps_revision_30d": 3.2, "return_20d": 8.0, "rsi_14": 62.0,
-                 "last_close": 100.0, "fifty_two_week_high": 110.0},
+        metrics=_verified_estimates({"fy1_eps_revision_30d": 3.2, "return_20d": 8.0, "rsi_14": 62.0,
+                 "last_close": 100.0, "fifty_two_week_high": 110.0}),
     )
     card = pre_earnings_card(report, item)
     assert card is not None
@@ -3781,7 +3829,7 @@ def _plan_report(
         x_signals=[],
         valuation=ValuationSnapshot(
             ticker=symbol, as_of_date=date(2026, 4, 28), source="yfinance",
-            metrics={"last_close": last_close},
+            metrics=_completed_price_metrics({"last_close": last_close}, date(2026, 4, 27)),
             retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
         ),
         earnings=earnings,

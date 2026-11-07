@@ -10,8 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from .earnings import knowledge_cutoff, latest_schedule, schedule_is_fresh, utc_timestamp, report_earnings_date
+from .period_contract import (
+    PERIOD_SCHEMA_VERSION, PERIOD_REQUIREMENTS, NASDAQ_REPORTED_PERIODS, reported_period_evidence,
+)
 
 from .models import (
+    USMarginMonth,
+    USMarginSnapshot,
     BacktestResult,
     BacktestTrade,
     HistoricalPriceBar,
@@ -278,6 +283,14 @@ CREATE TABLE IF NOT EXISTS earnings_dates (
   source TEXT NOT NULL,
   source_retrieved_at TEXT NOT NULL,
   UNIQUE(ticker, earnings_date, source)
+);
+
+CREATE TABLE IF NOT EXISTS us_margin_snapshots (
+  retrieved_at TEXT NOT NULL,
+  source TEXT NOT NULL,
+  source_url TEXT NOT NULL,
+  months_json TEXT NOT NULL,
+  PRIMARY KEY (retrieved_at, source)
 );
 
 CREATE TABLE IF NOT EXISTS earnings_observations (
@@ -627,6 +640,9 @@ def _cleanup_earnings_duplicates(conn: sqlite3.Connection) -> None:
 
 
 def save_report(conn: sqlite3.Connection, report: DailyReport) -> None:
+    """Save provider evidence; seed user state without replacing existing edits."""
+    if report.us_margin is not None:
+        save_us_margin(conn, report.us_margin)
     for ticker_report in report.ticker_reports:
         for article in ticker_report.articles:
             save_article(conn, article)
@@ -647,11 +663,11 @@ def save_report(conn: sqlite3.Connection, report: DailyReport) -> None:
     for snapshot in report.taiwan_market_stocks:
         save_taiwan_market_stock_snapshot(conn, snapshot)
     for state in report.research_states.values():
-        upsert_ticker_research_state(conn, state)
+        upsert_ticker_research_state(conn, state, overwrite=False)
     for review in report.post_earnings_reviews.values():
-        upsert_post_earnings_review(conn, review)
+        upsert_post_earnings_review(conn, review, overwrite=False)
     for trade in report.trade_journal:
-        upsert_trade_journal_entry(conn, trade)
+        upsert_trade_journal_entry(conn, trade, overwrite=False)
     # No commit here: this stays in the caller's transaction so it commits
     # atomically with save_report_run, avoiding a half-saved run if the process
     # dies between the two. (`with init_db(...) as conn` blocks still commit on
@@ -712,8 +728,99 @@ def save_x_signal(conn: sqlite3.Connection, signal: XSignal) -> None:
     )
 
 
+def _valid_period_schema(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == PERIOD_SCHEMA_VERSION
+
+
 def save_valuation(conn: sqlite3.Connection, valuation: ValuationSnapshot) -> None:
-    for metric_name, metric_value in valuation.metrics.items():
+    metrics = dict(valuation.metrics)
+    prior = dict(conn.execute(
+        """SELECT metric_name, metric_value FROM valuation_snapshots
+           WHERE ticker = ? AND as_of_date = ? AND source = ?
+             AND metric_name IN ('fundamentals_as_of_dates', 'fundamentals_sources', 'fundamentals_retrieved_at',
+                                 'period_schema_version', 'metric_periods', 'metric_period_ends',
+                                 'reported_eps_periods')""",
+        (valuation.ticker, valuation.as_of_date.isoformat(), valuation.source),
+    ))
+    if (any(key in prior for key in ("fundamentals_as_of_dates", "fundamentals_sources"))
+            or "fundamentals_as_of_dates" in metrics or "fundamentals_sources" in metrics):
+        dates = _coerce_metric_value(prior.get("fundamentals_as_of_dates"))
+        sources = _coerce_metric_value(prior.get("fundamentals_sources"))
+        observations = _coerce_metric_value(prior.get("fundamentals_retrieved_at"))
+        dates = dict(dates) if isinstance(dates, dict) else {}
+        sources = dict(sources) if isinstance(sources, dict) else {}
+        observations = dict(observations) if isinstance(observations, dict) else {}
+        for key in metrics:
+            dates.pop(key, None)
+            sources.pop(key, None)
+            observations.pop(key, None)
+        # A later native refresh on the same trading date replaces copied
+        # provenance for its fields; absent fields retain their own metadata.
+        incoming_dates = metrics.get("fundamentals_as_of_dates")
+        incoming_sources = metrics.get("fundamentals_sources")
+        incoming_observations = metrics.get("fundamentals_retrieved_at")
+        if isinstance(incoming_dates, dict):
+            dates.update(incoming_dates)
+        if isinstance(incoming_sources, dict):
+            sources.update(incoming_sources)
+        if isinstance(incoming_observations, dict):
+            observations.update({key: value for key, value in incoming_observations.items()
+                                 if key in metrics and key in dates and key in sources})
+        metrics.update({
+            "fundamentals_as_of_dates": dates, "fundamentals_sources": sources,
+            "fundamentals_retrieved_at": observations,
+            "fundamentals_fallback_fields": sorted(set(dates) & set(sources)),
+            "fundamentals_as_of_date": min(dates.values(), default=None),
+            "fundamentals_latest_as_of_date": max(dates.values(), default=None),
+        })
+    if (any(key in prior for key in ("period_schema_version", "metric_periods"))
+            or "period_schema_version" in metrics or "metric_periods" in metrics):
+        prior_version = _coerce_metric_value(prior.get("period_schema_version"))
+        prior_periods = _coerce_metric_value(prior.get("metric_periods"))
+        periods = (dict(prior_periods) if _valid_period_schema(prior_version)
+                   and isinstance(prior_periods, dict) else {})
+        prior_ends = _coerce_metric_value(prior.get("metric_period_ends"))
+        period_ends = dict(prior_ends) if isinstance(prior_ends, dict) else {}
+        prior_reported = _coerce_metric_value(prior.get("reported_eps_periods"))
+        reported_periods = dict(prior_reported) if isinstance(prior_reported, dict) else {}
+        # A native refresh cannot inherit the previous value's verification.
+        # Retain periods only for fields the new snapshot did not update.
+        for key in metrics:
+            periods.pop(key, None)
+            period_ends.pop(key, None)
+            reported_periods.pop(key, None)
+        incoming_version = metrics.get("period_schema_version")
+        incoming_periods = metrics.get("metric_periods")
+        incoming_ends = metrics.get("metric_period_ends")
+        incoming_valid = _valid_period_schema(incoming_version) and isinstance(incoming_periods, dict)
+        if incoming_valid:
+            for key, period in incoming_periods.items():
+                # A period-only update must not bless an older, unrelated
+                # numeric value that happens to share the snapshot key.
+                if key in metrics and metrics[key] is not None and isinstance(period, str):
+                    periods[key] = period
+                    if isinstance(incoming_ends, dict) and isinstance(incoming_ends.get(key), str):
+                        period_ends[key] = incoming_ends[key]
+                    proof = reported_period_evidence(metrics, key, valuation.as_of_date)
+                    if proof:
+                        reported_periods[key] = proof
+        metrics["metric_periods"] = periods
+        if "metric_period_ends" in prior or "metric_period_ends" in metrics:
+            metrics["metric_period_ends"] = period_ends
+        if "reported_eps_periods" in prior or "reported_eps_periods" in metrics:
+            metrics["reported_eps_periods"] = reported_periods
+        metrics["period_schema_version"] = (
+            PERIOD_SCHEMA_VERSION if incoming_valid or _valid_period_schema(prior_version)
+            else incoming_version if "period_schema_version" in metrics else prior_version
+        )
+    for metric_name, metric_value in metrics.items():
+        retrieved_at = valuation.retrieved_at
+        observations = metrics.get("fundamentals_retrieved_at")
+        if isinstance(observations, dict) and metric_name in observations:
+            try:
+                retrieved_at = utc_timestamp(datetime.fromisoformat(observations[metric_name]))
+            except (TypeError, ValueError):
+                pass
         conn.execute(
             """
             INSERT OR REPLACE INTO valuation_snapshots
@@ -726,9 +833,42 @@ def save_valuation(conn: sqlite3.Connection, valuation: ValuationSnapshot) -> No
                 valuation.source,
                 metric_name,
                 _serialize_metric_value(metric_value),
-                valuation.retrieved_at.isoformat(),
+                retrieved_at.isoformat(),
             ),
         )
+
+
+def save_us_margin(conn: sqlite3.Connection, snapshot: USMarginSnapshot) -> None:
+    rows = [{"month": item.month.isoformat(), "debit_million_usd": item.debit_million_usd,
+             "cash_credit_million_usd": item.cash_credit_million_usd,
+             "margin_credit_million_usd": item.margin_credit_million_usd} for item in snapshot.months]
+    conn.execute("INSERT OR IGNORE INTO us_margin_snapshots VALUES (?, ?, ?, ?)",
+                 (snapshot.retrieved_at.isoformat(), snapshot.source, snapshot.source_url, json.dumps(rows)))
+
+
+def load_us_margin(conn: sqlite3.Connection, *, report_date: date, known_at: datetime) -> USMarginSnapshot | None:
+    from .us_margin import month_end
+    cutoff = known_at.replace(tzinfo=timezone.utc) if known_at.tzinfo is None else known_at.astimezone(timezone.utc)
+    candidates = []
+    for retrieved, source, url, payload in conn.execute(
+        "SELECT retrieved_at, source, source_url, months_json FROM us_margin_snapshots"
+    ):
+        try:
+            stamp = datetime.fromisoformat(retrieved)
+            stamp = stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+            if stamp > cutoff:
+                continue
+            months = tuple(USMarginMonth(date.fromisoformat(row["month"]), row["debit_million_usd"],
+                                        row["cash_credit_million_usd"], row["margin_credit_million_usd"])
+                           for row in json.loads(payload))
+            months = tuple(item for item in months if month_end(item.month) <= report_date
+                           and isinstance(item.debit_million_usd, (int, float))
+                           and math.isfinite(item.debit_million_usd) and item.debit_million_usd >= 0)
+            if months:
+                candidates.append(USMarginSnapshot(months, stamp, source, url))
+        except (ValueError, TypeError, KeyError):
+            continue
+    return max(candidates, key=lambda item: item.retrieved_at) if candidates else None
 
 
 def save_taiwan_market_overview(
@@ -1044,14 +1184,23 @@ def _load_taiwan_market_stocks(
         WHERE as_of_date <= ?
     """
     params: list[object] = [before_or_on.isoformat()]
-    if cutoff is not None:
-        sql += " AND retrieved_at >= ?"
-        params.append(cutoff)
     sql += " ORDER BY as_of_date DESC, market, symbol"
+
+    rows = conn.execute(sql, params).fetchall()
+    if cutoff is not None:
+        # Freshness applies to each market's latest observation. Historical
+        # closes do not expire merely because they were retrieved yesterday.
+        latest: dict[str, tuple[str, str]] = {}
+        for row in rows:
+            market, as_of, retrieved = str(row[1]), str(row[0]), str(row[15])
+            if market not in latest or (as_of, retrieved) > latest[market]:
+                latest[market] = (as_of, retrieved)
+        fresh_markets = {market for market, (_, retrieved) in latest.items() if retrieved >= cutoff}
+        rows = [row for row in rows if str(row[1]) in fresh_markets]
 
     output: list[TaiwanMarketStockSnapshot] = []
     included_dates: list[str] = []
-    for row in conn.execute(sql, params).fetchall():
+    for row in rows:
         as_of_text = str(row[0])
         if as_of_text not in included_dates:
             if len(included_dates) >= max(1, session_limit):
@@ -1392,7 +1541,8 @@ def load_latest_valuation_snapshot(
 ) -> ValuationSnapshot | None:
     row = conn.execute(
         """
-        SELECT as_of_date, source, MAX(retrieved_at) AS latest_retrieved_at
+        SELECT as_of_date, source,
+               COALESCE(MAX(CASE WHEN metric_name = 'last_close' THEN retrieved_at END), MAX(retrieved_at)) AS latest_retrieved_at
         FROM valuation_snapshots
         WHERE ticker = ?
           AND as_of_date <= ?
@@ -1428,6 +1578,97 @@ def load_latest_valuation_snapshot(
     )
 
 
+def valuation_field_origin(
+    conn: sqlite3.Connection, ticker: str, metric_name: str, as_of_date: date, source: str,
+    *, known_at: datetime | None = None,
+) -> tuple[date, str] | None:
+    """Follow copied-field provenance, including chains saved by older versions.
+
+    A missing archived origin still has a useful declared date. Malformed or
+    cyclic provenance is unavailable, never evidence of a fresh observation.
+    """
+    seen: set[tuple[date, str]] = set()
+    while (as_of_date, source) not in seen:
+        seen.add((as_of_date, source))
+        value_row = conn.execute(
+            """SELECT retrieved_at FROM valuation_snapshots
+               WHERE ticker = ? AND as_of_date = ? AND source = ? AND metric_name = ?""",
+            (ticker, as_of_date.isoformat(), source, metric_name),
+        ).fetchone()
+        observed_day = as_of_date
+        if value_row is not None:
+            try:
+                retrieved_at = utc_timestamp(datetime.fromisoformat(value_row[0]))
+            except (TypeError, ValueError):
+                return None
+            if known_at is not None and retrieved_at > utc_timestamp(known_at):
+                return None
+            observed_day = retrieved_at.date()
+        metadata = dict(conn.execute(
+            """SELECT metric_name, metric_value FROM valuation_snapshots
+               WHERE ticker = ? AND as_of_date = ? AND source = ?
+                 AND metric_name IN ('fundamentals_as_of_dates', 'fundamentals_sources')""",
+            (ticker, as_of_date.isoformat(), source),
+        ))
+        dates = _coerce_metric_value(metadata.get("fundamentals_as_of_dates"))
+        sources = _coerce_metric_value(metadata.get("fundamentals_sources"))
+        if dates is None and sources is None:
+            return as_of_date, source
+        if not isinstance(dates, dict) or not isinstance(sources, dict):
+            return None
+        if metric_name not in dates and metric_name not in sources:
+            return as_of_date, source
+        try:
+            original_date = date.fromisoformat(str(dates[metric_name]))
+            original_source = sources[metric_name]
+            if (not isinstance(original_source, str) or not original_source or original_date > observed_day
+                    or (len(seen) > 1 and original_date > as_of_date)):
+                return None
+        except (ValueError, KeyError, TypeError):
+            return None
+        if (original_date, original_source) == (as_of_date, source):
+            # Same-day source merges may legitimately point at the original
+            # source record itself; they cannot make the date any younger.
+            return as_of_date, source
+        as_of_date, source = original_date, original_source
+    return None
+
+
+def _cached_metric_period(
+    conn: sqlite3.Connection,
+    ticker: str,
+    metric_name: str,
+    snapshot_date: str,
+    snapshot_source: str,
+    origin_source: str,
+    origin_date: date,
+    metadata_cache: dict[tuple[str, str], dict[str, object]],
+) -> tuple[bool, str | None, str | None]:
+    """Verify periods using the value's exact snapshot, never another row."""
+    key = (snapshot_date, snapshot_source)
+    if key not in metadata_cache:
+        raw = conn.execute(
+            """SELECT metric_name, metric_value FROM valuation_snapshots
+               WHERE ticker = ? AND as_of_date = ? AND source = ?
+                 AND metric_name IN ('period_schema_version', 'metric_periods', 'reported_eps_periods')""",
+            (ticker, snapshot_date, snapshot_source),
+        ).fetchall()
+        metadata_cache[key] = {name: _coerce_metric_value(value) for name, value in raw}
+    metadata = metadata_cache[key]
+    periods = metadata.get("metric_periods")
+    period = (periods.get(metric_name) if _valid_period_schema(metadata.get("period_schema_version"))
+              and isinstance(periods, dict) else None)
+    period = period if isinstance(period, str) else None
+    allowed = PERIOD_REQUIREMENTS.get(metric_name)
+    if allowed is not None:
+        return period in allowed, period, None
+    required = NASDAQ_REPORTED_PERIODS.get(metric_name)
+    if required is not None and "nasdaq" in origin_source.lower():
+        proof = reported_period_evidence(metadata, metric_name, origin_date)
+        return period == required and proof is not None, period, proof
+    return True, period, None
+
+
 def load_latest_valuation_metrics(
     conn: sqlite3.Connection,
     ticker: str,
@@ -1436,7 +1677,11 @@ def load_latest_valuation_metrics(
     before_or_on: date,
     after_or_on: date | None = None,
     excluded_sources: list[str] | tuple[str, ...] | set[str] = (),
-) -> dict[str, tuple[object, date, str]]:
+    period_contract: bool = False,
+    period_evidence: dict[str, str] | None = None,
+    retrieval_evidence: dict[str, str] | None = None,
+    known_at: datetime | None = None,
+) -> dict[str, tuple[object, date, str] | tuple[object, date, str, str | None]]:
     """Return the latest non-null cached value for each requested metric.
 
     A price-only provider snapshot may be newer than the last usable
@@ -1468,23 +1713,40 @@ def load_latest_valuation_metrics(
 
     rows = conn.execute(
         f"""
-        SELECT metric_name, metric_value, as_of_date, source
+        SELECT metric_name, metric_value, as_of_date, source, retrieved_at
         FROM valuation_snapshots
         WHERE {' AND '.join(conditions)}
         ORDER BY metric_name ASC, as_of_date DESC, retrieved_at DESC
         """,
         params,
     ).fetchall()
-    result: dict[str, tuple[object, date, str]] = {}
-    for metric_name, metric_value, as_of_date_text, source in rows:
+    result: dict[str, tuple[object, date, str] | tuple[object, date, str, str | None]] = {}
+    period_metadata: dict[tuple[str, str], dict[str, object]] = {}
+    for metric_name, metric_value, as_of_date_text, source, retrieved_at in rows:
         name = str(metric_name)
-        if name in result:
-            continue
-        result[name] = (
-            _coerce_metric_value(metric_value),
-            date.fromisoformat(str(as_of_date_text)),
-            str(source),
+        origin = valuation_field_origin(
+            conn, ticker, name, date.fromisoformat(str(as_of_date_text)), str(source), known_at=known_at,
         )
+        if origin is None:
+            continue
+        field_date, field_source = origin
+        if field_date > before_or_on or (after_or_on is not None and field_date < after_or_on):
+            continue
+        if period_contract:
+            valid, period, proof = _cached_metric_period(
+                conn, ticker, name, str(as_of_date_text), str(source), field_source, field_date, period_metadata,
+            )
+            if not valid:
+                continue
+        if name not in result or field_date > result[name][1]:
+            value = (_coerce_metric_value(metric_value), field_date, field_source)
+            result[name] = (*value, period) if period_contract else value
+            if retrieval_evidence is not None:
+                retrieval_evidence[name] = str(retrieved_at)
+            if period_contract and period_evidence is not None:
+                period_evidence.pop(name, None)
+                if proof:
+                    period_evidence[name] = proof
     return result
 
 
@@ -1496,7 +1758,11 @@ def load_latest_provenanced_valuation_metrics(
     before_or_on: date,
     after_or_on: date | None = None,
     included_sources: list[str] | tuple[str, ...] | set[str],
-) -> dict[str, tuple[object, date, str]]:
+    period_contract: bool = False,
+    period_evidence: dict[str, str] | None = None,
+    retrieval_evidence: dict[str, str] | None = None,
+    known_at: datetime | None = None,
+) -> dict[str, tuple[object, date, str] | tuple[object, date, str, str | None]]:
     """Return fields copied into a later snapshot with their original provenance.
 
     Price-only snapshots may contain fundamentals merged from another provider.
@@ -1521,7 +1787,8 @@ def load_latest_provenanced_valuation_metrics(
                dates_row.metric_value,
                sources_row.metric_value,
                value_row.as_of_date,
-               value_row.retrieved_at
+               value_row.retrieved_at,
+               value_row.source
         FROM valuation_snapshots AS value_row
         JOIN valuation_snapshots AS dates_row
           ON dates_row.ticker = value_row.ticker
@@ -1543,7 +1810,8 @@ def load_latest_provenanced_valuation_metrics(
         [ticker, *names, *sources, before_or_on.isoformat()],
     ).fetchall()
 
-    result: dict[str, tuple[object, date, str]] = {}
+    result: dict[str, tuple[object, date, str] | tuple[object, date, str, str | None]] = {}
+    period_metadata: dict[tuple[str, str], dict[str, object]] = {}
     for (
         metric_name,
         metric_value,
@@ -1551,10 +1819,9 @@ def load_latest_provenanced_valuation_metrics(
         sources_value,
         _snapshot_date,
         _retrieved_at,
+        snapshot_source,
     ) in rows:
         name = str(metric_name)
-        if name in result:
-            continue
         dates = _coerce_metric_value(dates_value)
         field_sources = _coerce_metric_value(sources_value)
         if not isinstance(dates, dict) or not isinstance(field_sources, dict):
@@ -1563,17 +1830,29 @@ def load_latest_provenanced_valuation_metrics(
         raw_source = field_sources.get(name)
         if not raw_date or not raw_source:
             continue
-        try:
-            field_date = date.fromisoformat(str(raw_date)[:10])
-        except ValueError:
+        origin = valuation_field_origin(
+            conn, ticker, name, date.fromisoformat(str(_snapshot_date)), str(snapshot_source), known_at=known_at,
+        )
+        if origin is None:
             continue
+        field_date, raw_source = origin
         if field_date > before_or_on or (after_or_on is not None and field_date < after_or_on):
             continue
-        result[name] = (
-            _coerce_metric_value(metric_value),
-            field_date,
-            str(raw_source),
-        )
+        if period_contract:
+            valid, period, proof = _cached_metric_period(
+                conn, ticker, name, str(_snapshot_date), str(snapshot_source), str(raw_source), field_date, period_metadata,
+            )
+            if not valid:
+                continue
+        if name not in result or field_date > result[name][1]:
+            value = (_coerce_metric_value(metric_value), field_date, str(raw_source))
+            result[name] = (*value, period) if period_contract else value
+            if retrieval_evidence is not None:
+                retrieval_evidence[name] = str(_retrieved_at)
+            if period_contract and period_evidence is not None:
+                period_evidence.pop(name, None)
+                if proof:
+                    period_evidence[name] = proof
     return result
 
 
@@ -1586,7 +1865,8 @@ def load_fresh_valuation_snapshot(
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat()
     row = conn.execute(
         """
-        SELECT vs.as_of_date, vs.source, MAX(vs.retrieved_at) AS latest_retrieved_at
+        SELECT vs.as_of_date, vs.source,
+               MAX(CASE WHEN vs.metric_name = 'last_close' THEN vs.retrieved_at END) AS latest_retrieved_at
         FROM valuation_snapshots AS vs
         WHERE vs.ticker = ?
           AND vs.retrieved_at >= ?
@@ -1712,7 +1992,7 @@ def load_post_earnings_reviews(
     }
 
 
-def upsert_ticker_research_state(conn: sqlite3.Connection, state: TickerResearchState) -> None:
+def upsert_ticker_research_state(conn: sqlite3.Connection, state: TickerResearchState, *, overwrite: bool = True) -> None:
     existing = load_ticker_research_states(conn, [state.ticker]).get(state.ticker)
     updated_at = state.updated_at or datetime.now(timezone.utc)
     review_status = state.review_status or _review_status_from_checklist(state.checklist)
@@ -1729,7 +2009,7 @@ def upsert_ticker_research_state(conn: sqlite3.Connection, state: TickerResearch
             or existing.thesis_trigger != state.thesis_trigger
             or existing_status != review_status
         )
-    conn.execute(
+    cursor = conn.execute(
         """
         INSERT INTO ticker_research_state
         (ticker, tag, thesis_state, thesis_trigger, thesis_text, note, checklist_json, revisit_date,
@@ -1757,6 +2037,7 @@ def upsert_ticker_research_state(conn: sqlite3.Connection, state: TickerResearch
           stop_loss = excluded.stop_loss,
           earnings_questions_json = excluded.earnings_questions_json,
           position_json = excluded.position_json
+        WHERE ?
         """,
         (
             state.ticker,
@@ -1779,9 +2060,10 @@ def upsert_ticker_research_state(conn: sqlite3.Connection, state: TickerResearch
             state.stop_loss,
             json.dumps([str(q) for q in state.earnings_questions]),
             json.dumps(_position_payload(state.position)),
+            overwrite,
         ),
     )
-    if changed:
+    if changed and cursor.rowcount:
         conn.execute(
             """
             INSERT INTO ticker_notes_history
@@ -1799,7 +2081,7 @@ def upsert_ticker_research_state(conn: sqlite3.Connection, state: TickerResearch
         )
 
 
-def upsert_post_earnings_review(conn: sqlite3.Connection, review: PostEarningsReview) -> None:
+def upsert_post_earnings_review(conn: sqlite3.Connection, review: PostEarningsReview, *, overwrite: bool = True) -> None:
     updated_at = review.updated_at or datetime.now(timezone.utc)
     conn.execute(
         """
@@ -1823,6 +2105,7 @@ def upsert_post_earnings_review(conn: sqlite3.Connection, review: PostEarningsRe
           management_keywords = excluded.management_keywords,
           thesis_changed = excluded.thesis_changed,
           updated_at = excluded.updated_at
+        WHERE ?
         """,
         (
             review.ticker,
@@ -1840,6 +2123,7 @@ def upsert_post_earnings_review(conn: sqlite3.Connection, review: PostEarningsRe
             review.management_keywords,
             review.thesis_changed,
             updated_at.isoformat(),
+            overwrite,
         ),
     )
 
@@ -1935,7 +2219,7 @@ def load_trade_journal_entries(
     ]
 
 
-def upsert_trade_journal_entry(conn: sqlite3.Connection, trade: TradeJournalEntry) -> None:
+def upsert_trade_journal_entry(conn: sqlite3.Connection, trade: TradeJournalEntry, *, overwrite: bool = True) -> None:
     trade_id = trade.trade_id.strip()
     if not trade_id:
         raise ValueError("Trade journal entry requires a trade_id.")
@@ -1974,6 +2258,7 @@ def upsert_trade_journal_entry(conn: sqlite3.Connection, trade: TradeJournalEntr
           setup = excluded.setup,
           note = excluded.note,
           updated_at = excluded.updated_at
+        WHERE ?
         """,
         (
             trade_id,
@@ -1995,6 +2280,7 @@ def upsert_trade_journal_entry(conn: sqlite3.Connection, trade: TradeJournalEntr
             trade.setup,
             trade.note,
             updated_at.isoformat(),
+            overwrite,
         ),
     )
 
@@ -2088,7 +2374,9 @@ def export_research_state_file(conn: sqlite3.Connection, path: str | Path) -> Pa
     return export_path
 
 
-def import_research_state_payload(conn: sqlite3.Connection, payload: dict[str, Any]) -> None:
+def import_research_state_payload(
+    conn: sqlite3.Connection, payload: dict[str, Any], *, preserve_review_metadata: bool = False,
+) -> None:
     exported = payload.get("tickers", {})
     if not isinstance(exported, dict):
         raise ValueError("Research state payload must contain a 'tickers' object.")
@@ -2096,11 +2384,28 @@ def import_research_state_payload(conn: sqlite3.Connection, payload: dict[str, A
     for symbol, row in exported.items():
         if not isinstance(row, dict):
             continue
-        checklist = row.get("checklist", [])
+        existing = load_ticker_research_states(conn, [str(symbol).upper()]).get(str(symbol).upper())
+        checklist = row.get("checklist", existing.checklist if existing else [])
         checklist_values = [str(value) for value in checklist] if isinstance(checklist, list) else []
-        review_status = str(row.get("review_status") or _review_status_from_checklist(checklist_values))
-        last_reviewed_at = _parse_datetime(row.get("last_reviewed_at"))
-        if review_status == "reviewed" and last_reviewed_at is None:
+        checklist_changed = existing is None or set(checklist_values) != set(existing.checklist)
+        review_status = (
+            _review_status_from_checklist(checklist_values) if existing is not None and checklist_changed
+            else str(row.get("review_status") or (existing.review_status if existing else _review_status_from_checklist(checklist_values)))
+        )
+        last_reviewed_at = (
+            _parse_datetime(row.get("last_reviewed_at")) if "last_reviewed_at" in row
+            else existing.last_reviewed_at if existing else None
+        )
+        if preserve_review_metadata and existing is not None:
+            # A browser may save repeatedly without reloading the report.
+            # Its embedded metadata predates any completed review just saved.
+            last_reviewed_at = existing.last_reviewed_at
+            if not checklist_changed:
+                review_status = existing.review_status
+        # An ordinary save must retain review history. Stamp only an actual
+        # transition to a completed checklist, retaining dated import evidence.
+        if (checklist_changed and review_status == "reviewed"
+                and (last_reviewed_at is None or (existing and last_reviewed_at == existing.last_reviewed_at))):
             last_reviewed_at = datetime.now(timezone.utc)
         state = TickerResearchState(
             ticker=str(symbol).upper(),
@@ -2525,8 +2830,6 @@ def _earnings_days(item: Any, anchor: date) -> int | None:
     earnings_date = getattr(earnings, "earnings_date", None)
     if not isinstance(earnings_date, date):
         return None
-    if earnings_date < anchor:
-        return (earnings_date - anchor).days
     return (report_earnings_date(item) - anchor).days
 
 

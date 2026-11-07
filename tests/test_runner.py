@@ -39,8 +39,10 @@ def _assume_yahoo_dns_is_available(monkeypatch):
         raise RuntimeError("No controlled provider response configured for this test")
     for name in ("fetch_nasdaq_us_price_valuation", "fetch_nasdaq_us_fundamentals",
                  "fetch_nasdaq_earnings_date", "fetch_coinbase_crypto_price_valuation",
+                 "fetch_kraken_crypto_price_valuation",
                  "fetch_yahoo_chart_price_valuation"):
         monkeypatch.setattr(runner, name, unavailable)
+    monkeypatch.setattr(runner.FinraMarginProvider, "fetch", unavailable)
 
 
 @pytest.fixture(autouse=True)
@@ -149,6 +151,9 @@ def test_yahoo_health_failure_uses_nasdaq_price_fallback(tmp_path: Path, monkeyp
         as_of_date=date(2026, 4, 27),
         source="Nasdaq 公開歷史日線（美股價格備援）",
         metrics={
+            "period_schema_version": 1,
+            "metric_periods": {},
+            "unverified_period_fields": [],
             "last_close": 101.0,
             "previous_close": 100.0,
             "price_history_as_of_date": "2026-04-27",
@@ -194,6 +199,9 @@ def test_historical_report_uses_bounded_price_history_and_skips_current_only_sou
         as_of_date=historical_date,
         source=runner.NASDAQ_US_PRICE_SOURCE,
         metrics={
+            "period_schema_version": 1,
+            "metric_periods": {},
+            "unverified_period_fields": [],
             "last_close": 101.0,
             "previous_close": 100.0,
             "rsi_14": 55.0,
@@ -263,7 +271,7 @@ def test_yahoo_health_failure_does_not_disable_current_nasdaq_fundamentals(
     monkeypatch,
 ) -> None:
     config_path = _write_config(tmp_path)
-    today = datetime.now().date()
+    today = datetime.now(timezone.utc).date()
     monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
     monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: True)
     price = ValuationSnapshot(
@@ -287,6 +295,8 @@ def test_yahoo_health_failure_does_not_disable_current_nasdaq_fundamentals(
         as_of_date=today,
         source=runner.NASDAQ_US_FUNDAMENTALS_SOURCE,
         metrics={
+            "period_schema_version": 1,
+            "metric_periods": {"ttm_eps": "TTM", "forward_eps": "NTM"},
             "market_cap": 3_000_000_000_000,
             "ttm_eps": 4.0,
             "forward_eps": 5.0,
@@ -397,6 +407,9 @@ def test_price_only_cache_never_suppresses_a_retry_of_the_live_fallback(tmp_path
         as_of_date=date(2026, 4, 27),
         source=runner.NASDAQ_US_PRICE_SOURCE,
         metrics={
+            "period_schema_version": 1,
+            "metric_periods": {},
+            "unverified_period_fields": [],
             "last_close": 100.0,
             "technical_history_version": runner.TECHNICAL_HISTORY_VERSION,
             "analyst_target_median": None,
@@ -408,7 +421,13 @@ def test_price_only_cache_never_suppresses_a_retry_of_the_live_fallback(tmp_path
         ticker="NVDA",
         as_of_date=date(2026, 4, 28),
         source=runner.NASDAQ_US_PRICE_SOURCE,
-        metrics={"last_close": 101.0, "price_history_as_of_date": "2026-04-28"},
+        metrics={
+            "period_schema_version": 1,
+            "metric_periods": {},
+            "unverified_period_fields": [],
+            "last_close": 101.0,
+            "price_history_as_of_date": "2026-04-28",
+        },
         retrieved_at=datetime.now(timezone.utc),
     )
     calls: list[date | None] = []
@@ -450,6 +469,8 @@ def test_fetch_one_ticker_merges_live_nasdaq_fundamentals_with_price_fallback(mo
         as_of_date=date(2026, 4, 28),
         source=runner.NASDAQ_US_FUNDAMENTALS_SOURCE,
         metrics={
+            "period_schema_version": 1,
+            "metric_periods": {"ttm_eps": "TTM", "forward_eps": "NTM", "next_fy_eps": "NEXT_FY"},
             "market_cap": 3_000_000_000_000,
             "ttm_eps": 5.0,
             "forward_eps": 10.0,
@@ -522,7 +543,11 @@ def test_fetch_one_ticker_replaces_expired_yahoo_earnings_with_nasdaq(monkeypatc
         fetch_valuation=True,
         fetch_earnings_calendar=True,
         price_fallback_as_of=date(2026, 9, 26),
-        cached_valuation=object(),
+        cached_valuation=ValuationSnapshot(
+            ticker=ticker.symbol, as_of_date=date(2026, 9, 25), source="yfinance",
+            metrics={"last_close": 100.0},
+            retrieved_at=datetime(2026, 9, 26, tzinfo=timezone.utc),
+        ),
         lookback_days=3,
         max_articles=5,
     )
@@ -562,7 +587,11 @@ def test_fetch_one_ticker_discards_unverified_past_earnings_estimate(monkeypatch
         fetch_valuation=True,
         fetch_earnings_calendar=True,
         price_fallback_as_of=date(2026, 9, 26),
-        cached_valuation=object(),
+        cached_valuation=ValuationSnapshot(
+            ticker=ticker.symbol, as_of_date=date(2026, 9, 25), source="yfinance",
+            metrics={"last_close": 100.0},
+            retrieved_at=datetime(2026, 9, 26, tzinfo=timezone.utc),
+        ),
         lookback_days=3,
         max_articles=5,
     )
@@ -611,7 +640,13 @@ def test_retry_missing_us_fundamentals_retries_only_incomplete_company_rows(monk
         ticker="NVDA",
         as_of_date=date(2026, 4, 28),
         source=runner.NASDAQ_US_FUNDAMENTALS_SOURCE,
-        metrics={"market_cap": 3_000_000_000_000, "ttm_eps": 5.0, "forward_eps": 10.0},
+        metrics={
+            "period_schema_version": 1,
+            "metric_periods": {"ttm_eps": "TTM", "forward_eps": "NTM"},
+            "market_cap": 3_000_000_000_000,
+            "ttm_eps": 5.0,
+            "forward_eps": 10.0,
+        },
         retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
     )
     calls: list[str] = []
@@ -719,9 +754,10 @@ def test_taiwan_official_close_fallback_derives_rsi_from_history() -> None:
         currency="TWD",
     )
     retrieved_at = datetime(2026, 4, 28, tzinfo=timezone.utc)
+    sessions = [date(2026, 4, day) for day in (28, 27, 24, 23, 22, 21, 20, 17, 16, 15, 14, 13, 10, 9, 8, 7)]
     official_rows = [
         TaiwanMarketStockSnapshot(
-            as_of_date=date(2026, 4, 28) - timedelta(days=offset),
+            as_of_date=session,
             market="twse",
             symbol="2330.TW",
             company_name="台積電",
@@ -738,7 +774,7 @@ def test_taiwan_official_close_fallback_derives_rsi_from_history() -> None:
             source="TWSE MI_INDEX",
             retrieved_at=retrieved_at,
         )
-        for offset in range(16)
+        for offset, session in enumerate(sessions)
     ]
     item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=None, earnings=None)
 
@@ -886,6 +922,8 @@ def test_fundamental_fallback_keeps_fresh_nasdaq_price_and_dates_cached_fields(t
         as_of_date=date(2026, 4, 20),
         source="yfinance",
         metrics={
+            "period_schema_version": 1,
+            "metric_periods": {"ttm_eps": "TTM", "forward_eps": "NTM", "forward_pe": "NTM"},
             "last_close": 190.0,
             "market_cap": 2_900_000_000_000,
             "ttm_eps": 5.0,
@@ -931,6 +969,8 @@ def test_fundamental_fallback_reuses_provenanced_fields_from_prior_price_snapsho
         as_of_date=date(2026, 4, 27),
         source=runner.NASDAQ_US_PRICE_SOURCE,
         metrics={
+            "period_schema_version": 1,
+            "metric_periods": {"forward_eps": "NTM"},
             "last_close": 200.0,
             "market_cap": 2_900_000_000_000,
             "forward_eps": 10.0,
@@ -984,7 +1024,12 @@ def test_fundamental_fallback_repairs_partial_full_provider_response(tmp_path: P
         ticker="NVDA",
         as_of_date=date(2026, 4, 20),
         source="yfinance",
-        metrics={"market_cap": 2_900_000_000_000, "forward_eps": 10.0},
+        metrics={
+            "period_schema_version": 1,
+            "metric_periods": {"forward_eps": "NTM"},
+            "market_cap": 2_900_000_000_000,
+            "forward_eps": 10.0,
+        },
         retrieved_at=datetime(2026, 4, 20, tzinfo=timezone.utc),
     )
     item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=partial_live, earnings=None)
@@ -1039,7 +1084,12 @@ def test_fundamental_fallback_expires_old_forward_estimates_before_reported_basi
         ticker="NVDA",
         as_of_date=date(2026, 4, 1),
         source="yfinance",
-        metrics={"market_cap": 2_000_000_000_000, "forward_eps": 10.0},
+        metrics={
+            "period_schema_version": 1,
+            "metric_periods": {"forward_eps": "NTM"},
+            "market_cap": 2_000_000_000_000,
+            "forward_eps": 10.0,
+        },
         retrieved_at=datetime(2026, 4, 1, tzinfo=timezone.utc),
     )
     item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=fresh_price, earnings=None)
@@ -1071,7 +1121,13 @@ def test_fundamental_fallback_merges_dated_cache_with_taiwan_official_price(tmp_
         ticker=ticker.symbol,
         as_of_date=date(2026, 4, 20),
         source="yfinance",
-        metrics={"market_cap": 25_000_000_000_000, "ttm_eps": 30.0, "forward_eps": 100.0},
+        metrics={
+            "period_schema_version": 1,
+            "metric_periods": {"ttm_eps": "TTM", "forward_eps": "NTM"},
+            "market_cap": 25_000_000_000_000,
+            "ttm_eps": 30.0,
+            "forward_eps": 100.0,
+        },
         retrieved_at=datetime(2026, 4, 20, tzinfo=timezone.utc),
     )
     item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=official_price, earnings=None)
@@ -1178,11 +1234,11 @@ def test_apply_plan_defaults_db_overrides_yaml() -> None:
     ]
     states = {"NVDA": TickerResearchState(ticker="NVDA", bull_case="DB bull", thesis_state="weakening")}
     merged = _apply_plan_defaults(states, tickers)
-    # Non-empty DB field wins; empty DB field falls back to YAML.
+    # Existing DB rows also own intentionally empty fields.
     assert merged["NVDA"].bull_case == "DB bull"
-    assert merged["NVDA"].bear_case == "YAML bear"
+    assert merged["NVDA"].bear_case == ""
     assert merged["NVDA"].thesis_state == "weakening"
-    assert merged["NVDA"].thesis_trigger == "execution"
+    assert merged["NVDA"].thesis_trigger == ""
 
 
 def test_apply_plan_defaults_ignores_empty_plan() -> None:
@@ -1405,13 +1461,19 @@ def test_run_daily_derives_revenue_revisions_from_valuation_history(tmp_path: Pa
     config_path = _write_config(tmp_path)
     db_path = tmp_path / "stock.sqlite3"
     today = datetime.now(timezone.utc).date()
-    previous_date = today - timedelta(days=40)
+    previous_date = today - timedelta(days=30)
     monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: False)
     previous = ValuationSnapshot(
         ticker="NVDA",
         as_of_date=previous_date,
         source="yfinance",
-        metrics={"next_fy_revenue": 100.0, "next_q_revenue": 50.0},
+        metrics={
+            "period_schema_version": 1,
+            "metric_periods": {"next_fy_revenue": "NEXT_FY", "next_q_revenue": "NEXT_QUARTER"},
+            "metric_period_ends": {"next_fy_revenue": "2027-12-31", "next_q_revenue": "2027-03-31"},
+            "next_fy_revenue": 100.0,
+            "next_q_revenue": 50.0,
+        },
         retrieved_at=datetime.combine(previous_date, datetime.min.time(), tzinfo=timezone.utc),
     )
     previous_report = DailyReport(
@@ -1435,7 +1497,14 @@ def test_run_daily_derives_revenue_revisions_from_valuation_history(tmp_path: Pa
             ticker="NVDA",
             as_of_date=today,
             source="yfinance",
-            metrics={"last_close": 900.0, "next_fy_revenue": 110.0, "next_q_revenue": 55.0},
+            metrics={
+                "period_schema_version": 1,
+                "metric_periods": {"next_fy_revenue": "NEXT_FY", "next_q_revenue": "NEXT_QUARTER"},
+                "metric_period_ends": {"next_fy_revenue": "2027-12-31", "next_q_revenue": "2027-03-31"},
+                "last_close": 900.0,
+                "next_fy_revenue": 110.0,
+                "next_q_revenue": 55.0,
+            },
             retrieved_at=datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc),
         )
 
@@ -1555,7 +1624,12 @@ def test_fetch_one_ticker_skips_earnings_fetch_for_crypto(monkeypatch) -> None:
         ticker="BTC-USD",
         as_of_date=date(2026, 4, 28),
         source="yfinance",
-        metrics={"last_close": 60000.0},
+        metrics={
+            "period_schema_version": 1,
+            "metric_periods": {},
+            "unverified_period_fields": [],
+            "last_close": 60000.0,
+        },
         retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
     )
     monkeypatch.setattr("stock_daily_research.runner.fetch_yfinance_valuation", lambda _t: snapshot)
@@ -1576,7 +1650,7 @@ def test_fetch_one_ticker_skips_earnings_fetch_for_crypto(monkeypatch) -> None:
         max_articles=5,
     )
 
-    assert result.valuation is snapshot
+    assert result.valuation == snapshot
     assert result.earnings is None
     assert result.warnings == []
 
@@ -1585,7 +1659,12 @@ def test_fetch_one_ticker_skips_earnings_fetch_for_etf(monkeypatch) -> None:
         ticker="0050.TW",
         as_of_date=date(2026, 4, 28),
         source="yfinance",
-        metrics={"last_close": 52.4},
+        metrics={
+            "period_schema_version": 1,
+            "metric_periods": {},
+            "unverified_period_fields": [],
+            "last_close": 52.4,
+        },
         retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
     )
     monkeypatch.setattr("stock_daily_research.runner.fetch_yfinance_valuation", lambda _ticker: snapshot)
@@ -1611,7 +1690,7 @@ def test_fetch_one_ticker_skips_earnings_fetch_for_etf(monkeypatch) -> None:
         max_articles=5,
     )
 
-    assert result.valuation is snapshot
+    assert result.valuation == snapshot
     assert result.earnings is None
     assert result.warnings == []
 

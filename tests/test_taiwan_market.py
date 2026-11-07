@@ -605,6 +605,92 @@ def test_twse_market_session_builds_official_breadth_and_excludes_etfs() -> None
     assert stocks[0].institutional_net_shares == 1_150.0
 
 
+@pytest.mark.parametrize("with_profiles", [False, True])
+def test_twse_watchlist_etf_quotes_do_not_enter_company_breadth(with_profiles) -> None:
+    retrieved_at = datetime(2026, 11, 6, tzinfo=timezone.utc)
+    payload = {
+        "stat": "OK", "date": "20261105", "tables": [{
+            "fields": ["證券代號", "證券名稱", "成交股數", "成交金額", "收盤價", "漲跌(+/-)", "漲跌價差"],
+            "data": [["2330", "台積電", "1000", "1000000", "1000", "+", "20"],
+                     ["0050", "元大台灣50", "2000", "200000", "100", "+", "1"],
+                     ["00685L", "群益臺灣加權正2", "3000", "150000", "50", "-", "1"],
+                     ["00999A", "未追蹤ETF", "1000", "10000", "10", "+", "1"]],
+        }],
+    }
+    profiles = {"2330": {"name": "台積電", "industry_code": "24", "industry_name": "半導體"}} if with_profiles else {}
+    quotes = []
+    pulse, stocks = _twse_market_session(payload, profiles, {}, retrieved_at,
+        quote_symbols=frozenset({"0050", "00685L"}), quote_history=quotes)
+    assert [stock.symbol for stock in stocks] == ["2330.TW"]
+    assert (pulse.advancers, pulse.decliners, pulse.unchanged) == (1, 0, 0)
+    assert [(quote.symbol, quote.close) for quote in quotes] == [("0050.TW", 100), ("00685L.TW", 50)]
+    assert all(quote.as_of_date == date(2026, 11, 5) for quote in quotes)
+    assert all(quote.industry_name == "ETF" for quote in quotes)
+
+
+def test_provider_reuses_official_etf_history_for_prices_and_rsi_without_fundamentals(monkeypatch) -> None:
+    from stock_daily_research.models import TickerReport
+    from stock_daily_research.runner import _apply_taiwan_official_price_fallbacks
+    provider = TaiwanMarketDataProvider(include_market_overview=False,
+        include_institutional_market=False, include_market_pulse=True)
+    tickers = [TickerConfig(symbol, symbol, market="twse", currency="TWD", has_fundamentals=False)
+               for symbol in ("0050.TW", "00685L.TW")]
+    requested = []
+    def get_json(url, params=None):
+        requested.append(url)
+        if url == TWSE_COMPANY_PROFILE_URL:
+            return [{"公司代號": "2330", "公司簡稱": "台積電", "產業別": "24"}]
+        assert url == TWSE_DAILY_CLOSE_URL, "ETFs must not trigger revenue, dividend or fundamental requests"
+        when = datetime.strptime(params["date"], "%Y%m%d").date()
+        if when > date(2026, 11, 5):
+            return {"stat": "沒有符合條件的資料"}
+        offset = (date(2026, 11, 5) - when).days
+        return {"stat": "OK", "date": params["date"], "tables": [{
+            "fields": ["證券代號", "證券名稱", "成交股數", "成交金額", "收盤價", "漲跌(+/-)", "漲跌價差"],
+            "data": [["2330", "台積電", "1000", "1000000", "1000", "+", "20"],
+                     ["0050", "元大台灣50", "2000", "200000", str(100-offset), "+", "1"],
+                     ["00685L", "群益臺灣加權正2", "3000", "150000", str(50-offset), "+", "1"]],
+        }]}
+    monkeypatch.setattr(provider, "_get_json", get_json)
+    monkeypatch.setattr(provider, "_institutional_flow", lambda *a: {})
+    result = provider.fetch(tickers, date(2026, 11, 6))
+    assert result.valuations == {}
+    assert result.snapshots == {}
+    assert len(result.quote_history) == 2 * taiwan_market.MARKET_HISTORY_SESSIONS
+    assert {stock.symbol for stock in result.market_stocks} == {"2330.TW"}
+    assert all(pulse.advancers == 1 for pulse in result.market_pulse)
+    rows = _apply_taiwan_official_price_fallbacks(
+        [TickerReport(ticker, [], [], None, None) for ticker in tickers],
+        [*result.market_stocks, *result.quote_history], date(2026, 11, 6))
+    for item, close in zip(rows, (100, 50)):
+        assert item.valuation.as_of_date == date(2026, 11, 5)
+        assert item.valuation.metrics["last_close"] == close
+        assert item.valuation.metrics["rsi_14"] == 100
+        assert item.valuation.metrics["forward_eps"] is None
+        assert item.valuation.metrics["ttm_eps"] is None
+        assert item.earnings is None
+        assert not item.ticker.has_fundamentals and not item.ticker.has_earnings
+
+
+@pytest.mark.parametrize("returned_date,expected_count", [("20261107", 0), ("20261105", 1)])
+def test_quote_history_uses_only_accepted_unique_sessions(monkeypatch, returned_date, expected_count) -> None:
+    provider = TaiwanMarketDataProvider()
+    monkeypatch.setattr(provider, "_company_profiles", lambda *a: {})
+    monkeypatch.setattr(provider, "_get_json", lambda *a, **kw: {
+        "stat": "OK", "date": returned_date, "tables": [{
+            "fields": ["證券代號", "證券名稱", "收盤價", "漲跌(+/-)", "漲跌價差"],
+            "data": [["0050", "元大台灣50", "100", "+", "1"]],
+        }],
+    })
+    quotes = []
+    pulses, stocks = provider._market_history(date(2026, 11, 6),
+        datetime(2026, 11, 6, tzinfo=timezone.utc), [], include_twse=True,
+        include_tpex=False, flow_by_symbol={}, quote_symbols=frozenset({"0050"}), quote_history=quotes)
+    assert len(quotes) == expected_count
+    assert len(pulses) == expected_count
+    assert stocks == []
+
+
 def test_tpex_market_sessions_respect_date_boundary_and_company_classification() -> None:
     retrieved_at = datetime(2026, 8, 6, tzinfo=timezone.utc)
     profiles = _company_profile_rows(

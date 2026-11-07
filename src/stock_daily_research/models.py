@@ -517,6 +517,22 @@ class TickerHistoryPoint:
 
 
 @dataclass(frozen=True)
+class USMarginMonth:
+    month: date
+    debit_million_usd: float
+    cash_credit_million_usd: float | None = None
+    margin_credit_million_usd: float | None = None
+
+
+@dataclass(frozen=True)
+class USMarginSnapshot:
+    months: tuple[USMarginMonth, ...]
+    retrieved_at: datetime
+    source: str = "FINRA Margin Statistics"
+    source_url: str = "https://www.finra.org/rules-guidance/key-topics/margin-accounts/margin-statistics"
+
+
+@dataclass(frozen=True)
 class TaiwanMarketOverview:
     as_of_date: date
     margin_maintenance_ratio_estimate: float
@@ -653,6 +669,7 @@ class DailyReport:
     ticker_history: dict[str, list[TickerHistoryPoint]] = field(default_factory=dict)
     history_overview: dict[str, Any] = field(default_factory=dict)
     settings: "AppSettings | None" = None
+    us_margin: USMarginSnapshot | None = None
 
 
 @dataclass(frozen=True)

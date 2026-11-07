@@ -57,6 +57,35 @@ async function verifySorting(page, expected, market) {
   await page.selectOption('#valuation-sort', 'symbol');
 }
 
+async function verifyPeriodSafety(page, expected) {
+  for (const [symbol, correct] of Object.entries(expected)) {
+    const row = page.locator(`#valuation-rows tr[data-symbol="${symbol}"]`);
+    const card = page.locator(`article[data-symbol="${symbol}"]`);
+    assert.equal(await row.isVisible(), true, `${symbol}: period acceptance row missing`);
+    assert.equal(clean(await row.locator('.eps-outlook-values').innerText()), correct.eps, `${symbol}: EPS period/value`);
+    assert.equal(clean(await row.locator('.eps-outlook').evaluate(el => el.previousElementSibling.textContent)), correct.pe,
+      `${symbol}: P/E basis/value`);
+    if (correct.signal) assert.equal(clean(await row.locator('.eps-outlook-signal').innerText()), correct.signal);
+    for (const forbidden of correct.forbidden || []) {
+      assert.ok(!(await row.innerText()).includes(forbidden), `${symbol}: unverified estimate/claim leaked: ${forbidden}`);
+    }
+    if (symbol === 'LEGACY') {
+      assert.equal(await row.getAttribute('data-forward-pe'), '', 'legacy estimate leaked into sorting');
+      assert.equal(await row.getAttribute('data-eps-growth'), '', 'legacy growth leaked into sorting');
+      assert.equal(await card.getAttribute('data-forward-pe'), '', 'legacy estimate leaked into card state');
+      assert.equal(await card.getAttribute('data-eps-growth'), '', 'legacy growth leaked into card state');
+    }
+    if (correct.blocked) {
+      assert.equal(await card.locator('.execution-status.blocked').count(), 1, `${symbol}: stale close must block execution`);
+      assert.equal(clean(await card.locator('.execution-waiting-title').innerText()), '價格資料未確認，暫停操作判斷');
+      assert.equal(await card.locator('.execution-plan-grid').count(), 0, `${symbol}: blocked plan leaked sizing/prices`);
+      assert.equal(await card.locator('.execution-watch-reference').count(), 0, `${symbol}: blocked plan leaked watch prices`);
+      assert.equal(await card.locator('.market-reading').count(), 0, `${symbol}: blocked plan leaked operator framework`);
+      assert.ok((await card.innerText()).includes('資料未確認，暫停操作判斷'), `${symbol}: missing health execution warning`);
+    }
+  }
+}
+
 (async () => {
   const browser = await playwright.chromium.launch(launch);
   let checks = 0;
@@ -66,7 +95,20 @@ async function verifySorting(page, expected, market) {
     page.on('pageerror', error => errors.push(error.message));
     // Static reports must work without a network or a local save server.
     await page.route(/^https?:/, route => route.abort());
+    let savedPayload;
+    await page.route('http://127.0.0.1:8765/api/save-research-state', async route => {
+      const headers = {'Access-Control-Allow-Origin':'null',
+        'Access-Control-Allow-Methods':'POST, OPTIONS',
+        'Access-Control-Allow-Headers':'Content-Type, X-Stock-Daily-Token'};
+      if (route.request().method() !== 'OPTIONS') savedPayload = route.request().postDataJSON();
+      const review_metadata = {};
+      for (const [symbol, row] of Object.entries(savedPayload?.research_state?.tickers || {})) {
+        review_metadata[symbol] = {review_status:row.review_status, last_reviewed_at:row.last_reviewed_at};
+      }
+      await route.fulfill({status:200, headers, contentType:'application/json', body:JSON.stringify({message:'test save complete', review_metadata})});
+    });
     for (const testCase of manifest.cases) {
+      await page.clock.setFixedTime(new Date(testCase.at));
       await page.emulateMedia({media:'screen'});
       await page.goto(pathToFileURL(testCase.html).href);
       for (const width of widths) {
@@ -75,6 +117,18 @@ async function verifySorting(page, expected, market) {
           await page.locator(`[data-market-tab="${market}"]`).click();
           await verifyRows(page, testCase.rows, market);
           await verifySorting(page, testCase.rows, market);
+          if (testCase.us_margin) {
+            const margin = page.locator('#us-margin-context');
+            assert.equal(await margin.isVisible(), market === 'us', 'US leverage panel must follow the market tab');
+            if (market === 'us') {
+              assert.equal(clean(await margin.locator('.taiwan-margin-value').innerText()), testCase.us_margin.debt);
+              const content = await margin.innerText();
+              assert.ok(content.includes('資料月 ' + testCase.us_margin.month + '（月資料）'));
+              assert.ok(content.includes('月增 ' + testCase.us_margin.mom));
+              assert.ok(content.includes('近 3 月 ' + testCase.us_margin.three_month));
+              assert.ok(!content.includes('25%'), 'a regulatory minimum is not a market measurement');
+            }
+          }
           assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false,
             `${testCase.id}: page overflow ${width}/${market}`);
           checks += 1;
@@ -92,8 +146,80 @@ async function verifySorting(page, expected, market) {
       assert.notEqual(await page.locator('html').getAttribute('data-theme'), firstTheme);
       await page.emulateMedia({media:'print'});
       assert.equal(await page.locator('#valuation-table').isVisible(), true);
-      console.log('PASS', testCase.id, 'exact values, all markets/widths, sort, collapse, themes, print');
+      await page.emulateMedia({media:'screen'});
+      const review = await page.evaluate(() => window.__serverResearch.AAPL);
+      assert.ok(review.last_reviewed_at, 'fixture must carry an existing review timestamp');
+      savedPayload = null;
+      await page.locator('#save-to-db').click();
+      await page.waitForFunction(() => document.querySelector('#save-status').textContent === 'test save complete');
+      assert.equal(savedPayload.research_state.tickers.AAPL.last_reviewed_at, review.last_reviewed_at);
+      assert.equal(savedPayload.research_state.tickers.AAPL.review_status, review.review_status);
+      console.log('PASS', testCase.id, 'exact values, all markets/widths, sort, collapse, themes, print, save metadata');
     }
+    let safetyChecks = 0;
+    assert.ok(manifest.safety_cases?.length, 'rebuild acceptance fixtures: EPS/execution safety cases are required');
+    for (const testCase of manifest.safety_cases || []) {
+      await page.clock.setFixedTime(new Date(testCase.at));
+      await page.emulateMedia({media:'screen'});
+      await page.goto(pathToFileURL(testCase.html).href);
+      await page.locator('[data-market-tab="us"]').click();
+      for (const width of widths) {
+        await page.setViewportSize({width, height:1000});
+        await verifyPeriodSafety(page, testCase.rows);
+        await page.selectOption('#valuation-sort', 'forward_pe_asc');
+        assert.deepEqual(await page.locator('#valuation-rows tr:visible').evaluateAll(rows => rows.map(row => row.dataset.symbol)),
+          ['MSTR', 'ANNUAL', 'LEGACY'], 'P/E sorting must use verified displayed basis, not legacy forward P/E');
+        await page.selectOption('#valuation-sort', 'eps_growth_desc');
+        assert.deepEqual(await page.locator('#valuation-rows tr:visible').evaluateAll(rows => rows.map(row => row.dataset.symbol)),
+          ['ANNUAL', 'LEGACY', 'MSTR'], 'unverified legacy growth must not rank first');
+        await page.selectOption('#valuation-sort', 'symbol');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false,
+          `${testCase.id}: page overflow ${width}`);
+        safetyChecks += 1;
+      }
+      console.log('PASS', testCase.id, 'literal NTM/annual values, legacy suppression, blocked execution, three widths');
+      if (process.argv.includes('--prove-oracle')) {
+        for (const mutation of ['period', 'execution']) {
+          await page.goto(pathToFileURL(testCase.html).href);
+          await page.locator('[data-market-tab="us"]').click();
+          if (mutation === 'period') {
+            await page.locator('#valuation-rows tr[data-symbol="MSTR"] .eps-outlook-values')
+              .evaluate(el => { el.textContent = 'TTM -60.88／下一財年 60.81'; });
+          } else {
+            await page.locator('article[data-symbol="LEGACY"] .execution-plan').evaluate(el => {
+              el.insertAdjacentHTML('beforeend', '<div class="execution-plan-grid">部位上限 999 單位</div>');
+            });
+          }
+          await assert.rejects(() => verifyPeriodSafety(page, testCase.rows), assert.AssertionError,
+            `browser oracle missed deliberate safety corruption: ${mutation}`);
+          console.log('PASS rejected deliberate browser corruption:', mutation);
+        }
+      }
+    }
+    // The open file must become read-only for plans across a new close,
+    // including when the Mac has just woken and the scheduler is still fetching.
+    const early = manifest.cases.find(value => value.id === 'early-login-before-us-close');
+    assert.ok(early);
+    await page.setViewportSize({width:480,height:1000});
+    await page.clock.setFixedTime(new Date('2026-10-29T03:59:59+08:00'));
+    await page.goto(pathToFileURL(early.html).href);
+    await page.locator('[data-market-tab="us"]').click();
+    assert.equal(await page.locator('#report-expiry-note').isVisible(), false);
+    assert.equal(await page.locator('#daily-summary').isVisible(), true);
+    await page.clock.setFixedTime(new Date('2026-10-29T04:00:00+08:00'));
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    assert.equal(await page.locator('#report-expiry-note').isVisible(), true);
+    assert.equal(await page.locator('#daily-summary').isVisible(), false);
+    assert.equal(await page.locator('.execution-plan:visible').count(), 0);
+    assert.ok(await page.locator('#valuation-rows tr:visible').count() > 0, 'old close remains available as dated evidence');
+    await page.locator('[data-market-tab="taiwan"]').click();
+    assert.equal(await page.locator('#report-expiry-note').isVisible(), false, 'US expiry must not disable Taiwan');
+    await page.clock.setFixedTime(new Date('2026-10-29T13:30:00+08:00'));
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    assert.equal(await page.locator('#report-expiry-note').isVisible(), true);
+    assert.equal(await page.locator('#daily-summary').isVisible(), false);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+    console.log('PASS open report expires at each market close and keeps dated quotes visible');
     if (process.argv.includes('--prove-oracle')) {
       const testCase = manifest.cases.find(value => value.id === 'after-same-day-publication');
       assert.ok(testCase, 'mutation case must exist');
@@ -115,8 +241,68 @@ async function verifySorting(page, expected, market) {
         console.log('PASS rejected deliberate browser corruption:', mutation);
       }
     }
+    const liveIndex = process.argv.indexOf('--live-margin-report');
+    if (liveIndex >= 0) {
+      await page.clock.setFixedTime(new Date());
+      const baselineIndex = process.argv.indexOf('--live-provider-baseline');
+      const providerRows = baselineIndex >= 0 ? JSON.parse(fs.readFileSync(process.argv[baselineIndex + 1], 'utf8')).rows : [];
+      const periodBaselineIndex = process.argv.indexOf('--live-period-baseline');
+      const periodRows = periodBaselineIndex >= 0 ? JSON.parse(fs.readFileSync(process.argv[periodBaselineIndex + 1], 'utf8')).rows : [];
+      // Optional spot-check against this run's independently recorded FINRA
+      // baseline. Not used for arbitrary future months in automated CI.
+      const expected = manifest.cases[0].us_margin;
+      assert.ok(expected, 'a recorded FINRA baseline is required');
+      await page.emulateMedia({media:'screen'});
+      await page.goto(pathToFileURL(path.resolve(process.argv[liveIndex + 1])).href);
+      for (const width of [1440,1024,760,480]) {
+        await page.setViewportSize({width,height:1000});
+        for (const market of markets) {
+          await page.locator(`[data-market-tab="${market}"]`).click();
+          const visibleMarkets = await page.locator('#valuation-rows tr:visible').evaluateAll(rows => rows.map(row => row.dataset.market));
+          assert.ok(visibleMarkets.every(value => bucket(value) === market), 'published report mixed markets');
+          for (const expectedRow of providerRows.filter(row => bucket(row.market) === market)) {
+            const row = page.locator(`#valuation-rows tr[data-symbol="${expectedRow.symbol}"]`);
+            assert.equal(await row.isVisible(), true, `${expectedRow.symbol}: provider row missing`);
+            assert.equal(await row.locator('td').nth(1).innerText().then(text => Number(text.replaceAll(',', '').trim())), expectedRow.close,
+              `${expectedRow.symbol}: official completed close`);
+            if (expectedRow.rsi != null) {
+              assert.equal(Number(await row.getAttribute('data-rsi')), expectedRow.rsi, `${expectedRow.symbol}: RSI`);
+            }
+            if (expectedRow.price_date) {
+              assert.ok((await page.locator(`article[data-symbol="${expectedRow.symbol}"] .price-asof`).innerText()).includes(expectedRow.price_date),
+                `${expectedRow.symbol}: original price date is missing`);
+            }
+            if (expectedRow.no_earnings) assert.ok((await row.locator('td').last().innerText()).includes('不適用'));
+          }
+          for (const expectedRow of periodRows.filter(row => bucket(row.market) === market)) {
+            const row = page.locator(`#valuation-rows tr[data-symbol="${expectedRow.symbol}"]`);
+            assert.equal(await row.isVisible(), true, `${expectedRow.symbol}: live EPS row missing`);
+            assert.equal(clean(await row.locator('.eps-outlook-values').innerText()), expectedRow.eps_text,
+              `${expectedRow.symbol}: raw-source EPS values/periods disagree`);
+            const pe = await row.locator('.eps-outlook').evaluate(el => el.previousElementSibling.textContent);
+            assert.equal(clean(pe), `${(expectedRow.close / expectedRow.expected.forward_eps).toFixed(2)} ${expectedRow.pe_basis}`,
+              `${expectedRow.symbol}: live P/E must use NTM price/EPS`);
+            assert.equal(await row.getAttribute('data-eps-growth'), '', `${expectedRow.symbol}: incompatible growth reached live sort`);
+            assert.ok(!(await row.innerText()).includes('預估轉盈'), `${expectedRow.symbol}: incompatible turnaround claim`);
+            assert.ok(!(await row.innerText()).includes('下一財年'), `${expectedRow.symbol}: NTM relabeled as next fiscal year`);
+          }
+          const margin = page.locator('#us-margin-context');
+          assert.equal(await margin.isVisible(), market === 'us');
+          if (market === 'us') {
+            assert.equal(clean(await margin.locator('.taiwan-margin-value').innerText()), expected.debt);
+            const text = await margin.innerText();
+            assert.ok(text.includes('資料月 ' + expected.month + '（月資料）'));
+            assert.ok(text.includes('月增 ' + expected.mom));
+            await margin.scrollIntoViewIfNeeded();
+            await page.screenshot({path:path.resolve(`output/market-leverage-${width}.png`)});
+          }
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+        }
+      }
+      console.log('PASS published report: exact FINRA values, independent completed closes/EPS periods, four widths and three markets');
+    }
     assert.deepEqual(errors, [], 'uncaught browser errors');
-    console.log(`PASS ${checks} market/viewport/day combinations; no browser errors`);
+    console.log(`PASS ${checks} market/viewport/day combinations; ${safetyChecks} EPS/execution safety viewports; no browser errors`);
   } finally {
     await browser.close();
   }

@@ -30,6 +30,19 @@ Generated: {{ report.generated_at|twn_datetime }}
 
 {% endif %}
 
+{% if us_margin.visible %}
+## 美股市場槓桿
+
+- FINRA 融資餘額：{{ us_margin.debt_label }} · {{ us_margin.status }}
+{% if us_margin.available %}
+- 月增 {{ us_margin.mom_label }} · 近 3 月 {{ us_margin.three_month_label }}{{ (' · 年增 ' ~ us_margin.yoy_label) if us_margin.has_yoy else '' }}
+{% endif %}
+- 資料：{{ us_margin.source_label }} · {{ us_margin.source_url }}
+- {{ us_margin.detail }}
+- FINRA 會員券商客戶融資帳戶彙總，通常於次月第三週公布；不等同全市場或個人帳戶融資維持率。
+
+{% endif %}
+
 {% if taiwan_margin.visible %}
 ## 台股融資風險
 

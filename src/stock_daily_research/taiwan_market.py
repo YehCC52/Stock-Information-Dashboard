@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from math import isfinite
 import socket
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from .market_sessions import latest_completed_session_day
 from .models import (
     TaiwanInstitutionalMarketSnapshot,
     TaiwanMarketOverview,
@@ -35,6 +37,7 @@ TWSE_DAILY_CLOSE_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
 TWSE_COMPANY_PROFILE_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap03_L"
 TPEX_COMPANY_PROFILE_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"
 TPEX_DAILY_CLOSE_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
+TPEX_STOCK_HISTORY_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock"
 TPEX_MARKET_HIGHLIGHT_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainborad_highlight"
 TWSE_VALUATION_URL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
 TPEX_VALUATION_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
@@ -94,6 +97,9 @@ class TaiwanMarketFetchResult:
     market_pulse: list[TaiwanMarketPulseSnapshot] = field(default_factory=list)
     market_stocks: list[TaiwanMarketStockSnapshot] = field(default_factory=list)
     valuations: dict[str, ValuationSnapshot] = field(default_factory=dict)
+    # Watchlist ETF quotes support price fallback without entering the company
+    # breadth, industry rankings or fundamental valuation universe.
+    quote_history: list[TaiwanMarketStockSnapshot] = field(default_factory=list)
 
 
 class TaiwanMarketDataProvider:
@@ -107,6 +113,7 @@ class TaiwanMarketDataProvider:
         include_market_overview: bool = True,
         include_institutional_market: bool | None = None,
         include_market_pulse: bool | None = None,
+        include_quote_history: bool | None = None,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self.include_current_disclosures = include_current_disclosures
@@ -121,6 +128,7 @@ class TaiwanMarketDataProvider:
             if include_market_pulse is None
             else include_market_pulse
         )
+        self.include_quote_history = self.include_market_pulse if include_quote_history is None else include_quote_history
         self._dns_unavailable_hosts: set[str] = set()
 
     def fetch(self, tickers: list[TickerConfig], report_date: date) -> TaiwanMarketFetchResult:
@@ -145,12 +153,12 @@ class TaiwanMarketDataProvider:
         revenue_by_symbol: dict[str, dict[str, object]] = {}
         dividend_by_symbol: dict[str, dict[str, object]] = {}
         flow_by_symbol: dict[str, dict[str, object]] = {}
-        if twse_tickers and self.include_current_disclosures:
+        if any(ticker.has_fundamentals for ticker in twse_tickers) and self.include_current_disclosures:
             revenue_by_symbol.update(self._monthly_revenue(TWSE_MONTHLY_REVENUE_URL, "TWSE", warnings))
             dividend_by_symbol.update(self._cash_dividends(TWSE_DIVIDEND_URL, "TWSE", warnings))
         if twse_tickers:
             flow_by_symbol.update(self._institutional_flow(report_date, warnings))
-        if tpex_tickers and self.include_current_disclosures:
+        if any(ticker.has_fundamentals for ticker in tpex_tickers) and self.include_current_disclosures:
             revenue_by_symbol.update(self._monthly_revenue(TPEX_MONTHLY_REVENUE_URL, "TPEx", warnings))
             dividend_by_symbol.update(self._cash_dividends(TPEX_DIVIDEND_URL, "TPEx", warnings))
         if tpex_tickers:
@@ -158,6 +166,7 @@ class TaiwanMarketDataProvider:
 
         market_pulse: list[TaiwanMarketPulseSnapshot] = []
         market_stocks: list[TaiwanMarketStockSnapshot] = []
+        quote_history: list[TaiwanMarketStockSnapshot] = []
         if self.include_market_pulse:
             market_pulse, market_stocks = self._market_history(
                 report_date,
@@ -166,7 +175,15 @@ class TaiwanMarketDataProvider:
                 include_twse=bool(twse_tickers),
                 include_tpex=bool(tpex_tickers),
                 flow_by_symbol=flow_by_symbol,
+                quote_symbols=frozenset(ticker.display_symbol for ticker in twse_tickers if not ticker.has_fundamentals),
+                quote_history=quote_history,
             )
+
+        if self.include_quote_history and tpex_tickers:
+            # The OpenAPI daily quote endpoint is a latest-day snapshot. Its
+            # date argument cannot backfill history; use the official month
+            # query for the watched securities instead.
+            quote_history.extend(self._tpex_watchlist_history(tpex_tickers, report_date, retrieved_at, warnings))
 
         valuations = (
             self._official_valuation_snapshots(
@@ -223,7 +240,36 @@ class TaiwanMarketDataProvider:
             market_pulse=market_pulse,
             market_stocks=market_stocks,
             valuations=valuations,
+            quote_history=quote_history,
         )
+
+    def _tpex_watchlist_history(
+        self, tickers: list[TickerConfig], report_date: date,
+        retrieved_at: datetime, warnings: list[str],
+    ) -> list[TaiwanMarketStockSnapshot]:
+        completed = latest_completed_session_day("tpex", retrieved_at)
+        if completed is None:
+            return []
+        before_or_on = min(report_date, completed)
+        output: list[TaiwanMarketStockSnapshot] = []
+        for ticker in tickers:
+            month = before_or_on.replace(day=1)
+            history: list[TaiwanMarketStockSnapshot] = []
+            for _ in range(3):
+                try:
+                    payload = self._get_json(TPEX_STOCK_HISTORY_URL, params={
+                        "code": ticker.display_symbol, "date": month.strftime("%Y/%m/%d"), "response": "json",
+                    })
+                except requests.RequestException:
+                    break
+                history.extend(_tpex_stock_month_history(payload, ticker, retrieved_at, before_or_on, month))
+                if len(history) >= MARKET_HISTORY_SESSIONS:
+                    break
+                month = (month - timedelta(days=1)).replace(day=1)
+            if not history:
+                warnings.append(f"{ticker.display_symbol} 上櫃官方歷史日線暫時無法取得；不足的技術指標維持未提供。")
+            output.extend(history)
+        return output
 
     def _official_valuation_snapshots(
         self,
@@ -495,6 +541,8 @@ class TaiwanMarketDataProvider:
         include_twse: bool,
         include_tpex: bool,
         flow_by_symbol: dict[str, dict[str, object]],
+        quote_symbols: frozenset[str] = frozenset(),
+        quote_history: list[TaiwanMarketStockSnapshot] | None = None,
     ) -> tuple[list[TaiwanMarketPulseSnapshot], list[TaiwanMarketStockSnapshot]]:
         pulses: list[TaiwanMarketPulseSnapshot] = []
         stocks: list[TaiwanMarketStockSnapshot] = []
@@ -523,11 +571,14 @@ class TaiwanMarketDataProvider:
                     )
                 except requests.RequestException:
                     continue
+                session_quotes: list[TaiwanMarketStockSnapshot] = []
                 session = _twse_market_session(
                     payload,
                     profiles,
                     flow_by_symbol,
                     retrieved_at,
+                    quote_symbols=quote_symbols,
+                    quote_history=session_quotes,
                 )
                 if session is None:
                     continue
@@ -537,6 +588,8 @@ class TaiwanMarketDataProvider:
                 seen_dates.add(pulse.as_of_date)
                 pulses.append(pulse)
                 stocks.extend(session_stocks)
+                if quote_history is not None:
+                    quote_history.extend(session_quotes)
                 if len(seen_dates) >= _MARKET_HISTORY_SESSIONS:
                     break
             if not seen_dates:
@@ -810,6 +863,9 @@ def _twse_market_session(
     profiles: dict[str, dict[str, str]],
     flow_by_symbol: dict[str, dict[str, object]],
     retrieved_at: datetime,
+    *,
+    quote_symbols: frozenset[str] = frozenset(),
+    quote_history: list[TaiwanMarketStockSnapshot] | None = None,
 ) -> tuple[TaiwanMarketPulseSnapshot, list[TaiwanMarketStockSnapshot]] | None:
     as_of = _payload_date(payload)
     if as_of is None:
@@ -835,9 +891,11 @@ def _twse_market_session(
                 continue
             code = _row_value(raw, indexes["code"])
             profile = profiles.get(code)
-            if profiles and profile is None:
-                continue
-            if profile is None and not (len(code) == 4 and code.isdigit()):
+            is_company = profile is not None or (
+                not profiles and len(code) == 4 and code.isdigit() and not code.startswith("00")
+            )
+            is_quote = code in quote_symbols
+            if not is_company and not is_quote:
                 continue
             close = _number_value(_row_value(raw, indexes["close"]))
             if close is None or close <= 0:
@@ -850,38 +908,40 @@ def _twse_market_session(
             change_pct = _close_change_pct(close, signed_change)
             flow = _flow_for_session(flow_by_symbol.get(code, {}), as_of)
             industry_code = profile.get("industry_code", "") if profile else ""
-            stocks.append(
-                TaiwanMarketStockSnapshot(
-                    as_of_date=as_of,
-                    market="twse",
-                    symbol=f"{code}.TW",
-                    company_name=(
-                        profile.get("name", code)
-                        if profile
-                        else _row_value(raw, indexes["name"]) or code
-                    ),
-                    industry_code=industry_code,
-                    industry_name=(
-                        profile.get("industry_name", "\u672a\u5206\u985e")
-                        if profile
-                        else "\u672a\u5206\u985e"
-                    ),
-                    close=close,
-                    change_pct=round(change_pct, 4),
-                    trading_shares=_number_value(
-                        _row_value(raw, indexes["shares"])
-                    ) or 0.0,
-                    turnover_twd=_number_value(
-                        _row_value(raw, indexes["amount"])
-                    ) or 0.0,
-                    foreign_net_shares=flow.get("foreign"),
-                    investment_trust_net_shares=flow.get("trust"),
-                    dealer_net_shares=flow.get("dealer"),
-                    institutional_net_shares=flow.get("total"),
-                    source="TWSE MI_INDEX / company profile / T86",
-                    retrieved_at=retrieved_at,
-                )
+            snapshot = TaiwanMarketStockSnapshot(
+                as_of_date=as_of,
+                market="twse",
+                symbol=f"{code}.TW",
+                company_name=(
+                    profile.get("name", code)
+                    if profile
+                    else _row_value(raw, indexes["name"]) or code
+                ),
+                industry_code=industry_code,
+                industry_name=(
+                    profile.get("industry_name", "\u672a\u5206\u985e")
+                    if profile
+                    else "ETF" if is_quote else "\u672a\u5206\u985e"
+                ),
+                close=close,
+                change_pct=round(change_pct, 4),
+                trading_shares=_number_value(
+                    _row_value(raw, indexes["shares"])
+                ) or 0.0,
+                turnover_twd=_number_value(
+                    _row_value(raw, indexes["amount"])
+                ) or 0.0,
+                foreign_net_shares=flow.get("foreign"),
+                investment_trust_net_shares=flow.get("trust"),
+                dealer_net_shares=flow.get("dealer"),
+                institutional_net_shares=flow.get("total"),
+                source="TWSE MI_INDEX / company profile / T86" if is_company else "TWSE MI_INDEX（ETF 收盤／成交量）",
+                retrieved_at=retrieved_at,
             )
+            if is_company:
+                stocks.append(snapshot)
+            if is_quote and quote_history is not None:
+                quote_history.append(snapshot)
 
     pulse = _twse_market_pulse_snapshot(
         payload,
@@ -989,6 +1049,52 @@ def _twse_market_pulse_snapshot(
         source="TWSE MI_INDEX",
         retrieved_at=retrieved_at,
     )
+
+
+def _tpex_stock_month_history(
+    payload: object, ticker: TickerConfig, retrieved_at: datetime,
+    before_or_on: date, month: date,
+) -> list[TaiwanMarketStockSnapshot]:
+    """Parse the exchange's named month columns, retaining their units."""
+    if (not isinstance(payload, dict) or str(payload.get("code")) != ticker.display_symbol
+            or str(payload.get("date")) != month.strftime("%Y%m%d")):
+        return []
+    tables = payload.get("tables")
+    if not isinstance(tables, list):
+        return []
+    output = []
+    for table in tables:
+        if not isinstance(table, dict):
+            continue
+        raw_fields, data = table.get("fields"), table.get("data")
+        if not isinstance(raw_fields, list) or not isinstance(data, list):
+            continue
+        fields = ["".join(str(field).split()) for field in raw_fields]
+        required = ["日期", "收盤", "漲跌", "成交仟元"]
+        volume = next((field for field in ("成交張數", "成交仟股", "成交股數") if field in fields), None)
+        if not all(field in fields for field in required) or volume is None:
+            continue
+        for values in data:
+            if not isinstance(values, list) or len(values) != len(fields):
+                continue
+            row = dict(zip(fields, values))
+            as_of = _taiwan_date(str(row["日期"]))
+            close, shares, turnover, change = (_number_value(row.get(field)) for field in ("收盤", volume, "成交仟元", "漲跌"))
+            if (as_of is None or as_of > before_or_on or as_of.replace(day=1) != month
+                    or close is None or close <= 0 or shares is None or shares < 0
+                    or turnover is None or turnover < 0 or change is None
+                    or not all(isfinite(v) for v in (close, shares, turnover, change))):
+                continue
+            output.append(TaiwanMarketStockSnapshot(
+                as_of_date=as_of, market="tpex", symbol=ticker.symbol,
+                company_name=ticker.company_name, industry_code="", industry_name="未分類",
+                close=close, change_pct=_close_change_pct(close, change),
+                trading_shares=shares * (1 if volume == "成交股數" else 1000),
+                turnover_twd=turnover * 1000, foreign_net_shares=None,
+                investment_trust_net_shares=None, dealer_net_shares=None,
+                institutional_net_shares=None, source="TPEx 個股日成交資訊（月查詢）", retrieved_at=retrieved_at,
+            ))
+    return output
 
 
 def _tpex_market_sessions(

@@ -52,11 +52,28 @@ def knowledge_cutoff(anchor: date, timezone_name: str = "Asia/Taipei") -> dateti
     return datetime.combine(anchor + timedelta(days=1), time.min, ZoneInfo(timezone_name)).astimezone(timezone.utc)
 
 
-def report_earnings_date(item: TickerReport) -> date | None:
-    """Calendar-day reminders for Taiwan readers, retaining the source date."""
-    event = item.earnings
+def schedule_report_date(event: EarningsDate | None, market: str) -> date | None:
+    """Taipei reminder date; US after-market announcements cross midnight."""
     if event is None or event.earnings_date is None:
         return None
-    if item.ticker.market == "us" and event.time_of_day == "after_market":
+    if market == "us" and event.time_of_day == "after_market":
         return event.earnings_date + timedelta(days=1)
     return event.earnings_date
+
+
+def report_earnings_date(item: TickerReport) -> date | None:
+    return schedule_report_date(item.earnings, item.ticker.market)
+
+
+def schedule_has_passed(event: EarningsDate, market: str, anchor: date, as_of: datetime | None = None) -> bool:
+    if schedule_priority(event) >= 3 and "已公布" in event.source and event.earnings_date <= anchor:
+        return True
+    if schedule_report_date(event, market) < anchor:
+        return True
+    if market == "us" and event.time_of_day == "after_market" and event.earnings_date < anchor:
+        # Keep the entire US after-hours window open; a session label is not
+        # an exact release time. At 00:30 Taipei the US session is still ahead.
+        instant = utc_timestamp(as_of) if as_of is not None else knowledge_cutoff(anchor)
+        eastern = instant.astimezone(ZoneInfo("America/New_York"))
+        return eastern.date() > event.earnings_date or (eastern.date() == event.earnings_date and eastern.hour >= 20)
+    return False

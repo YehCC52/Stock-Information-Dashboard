@@ -7,6 +7,9 @@
     "SNDK": "https://www.sandisk.com/company/newsroom/press-releases/2026/2026-09-29-sandisk-to-report-first-quarter-fiscal-year-2027-results-on-october-29-2026",
     "MSTR": "https://www.strategy.com/investor-relations/events-presentations"
   },
+  "us_margin_expectation": {
+    "debt": "1.480 兆美元", "month": "2026-09", "mom": "+1.80%", "three_month": "-1.47%"
+  },
   "observations": [
     ["META", "2026-10-29", "unknown", "yfinance", "2026-08-24T14:52:14+00:00"],
     ["META", "2026-10-21", "after_market", "Nasdaq/Zacks 公開財報日曆（已排程）", "2026-10-21T02:34:52+00:00"],
@@ -80,6 +83,11 @@
     {"id":"after-weekend", "at":"2026-11-03T09:00:00+08:00", "copy_expected":"next-day-outage", "overrides":{
       "AAPL":[null,"11/02 行程已過","下次未確認",null],
       "3264.TWO":[null,"11/02 行程已過","下次未確認",null]
+    }},
+    {"id":"early-login-before-us-close", "at":"2026-10-29T00:30:00+08:00", "copy_expected":"before-revision", "overrides":{
+      "MSFT":["2026-10-28","10/28 美東盤後","台北 10/29 清晨 · 已排程",0],
+      "GOOGL":["2026-10-28","10/28 美東盤後","台北 10/29 清晨 · 已排程",0],
+      "3264.TWO":["2026-11-02","11/02 台北盤前","已排程",4]
     }}
   ]
 }

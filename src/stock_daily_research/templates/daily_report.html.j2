@@ -1460,6 +1460,8 @@
       text-align: right;
       white-space: nowrap;
     }
+    .us-margin-context { grid-template-columns: minmax(160px, 0.7fr) auto minmax(180px, 1fr); }
+    .us-margin-context > .taiwan-margin-source { grid-column: 1 / -1; white-space: normal; text-align: left; }
     .taiwan-chip-context {
       grid-column: 1 / -1;
       min-width: 0;
@@ -3145,6 +3147,7 @@
     .compare-table-wrap td.change-neg { color: var(--danger); font-weight: 600; }
     .ticker-symbol { font-weight: 800; font-size: 18px; line-height: 1.1; }
     .ticker-name { color: var(--muted); font-size: 12px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .price-asof { margin-top: 4px; line-height: 1.4; overflow-wrap: anywhere; }
     .cross-market-links {
       display: flex;
       flex-wrap: wrap;
@@ -3804,6 +3807,13 @@
       .market-reading-invalidation { white-space: normal; }
 
     }
+    :root[data-expired-actions] :is(
+      #morning-actions, #daily-summary, #hero, #strategy-screener, #capital-allocation,
+      #todays-focus, #book-today, #book-impact, #rule-alerts, .execution-plan,
+      .market-reading, .plan-trigger-chip, .health-diagnostic-action, .insight-row.action,
+      .insight-row.score, .insight-row.technical, .right-side-check
+    ) { display: none !important; }
+    #report-expiry-note { color: var(--warning); margin-top: 4px; }
     @media print {
       :root { color-scheme: light; }
       body { background: white; }
@@ -3822,6 +3832,7 @@
       <div>
         <h1>每日股票研究</h1>
         <div class="muted">{{ report.report_date.isoformat() }} | 產生時間：{{ report.generated_at|twn_datetime|replace('Taiwan Time', '台灣時間') }}</div>
+        <div id="report-expiry-note" role="status" hidden>本版行情時效已到，操作提示已暫停。請開啟排程更新後的報表。</div>
       </div>
       <div class="header-right">
         <div class="top-tools" aria-label="Dashboard tools">
@@ -3874,6 +3885,25 @@
         <div class="market-workspace-stat"><strong id="market-stat-attention">0</strong><span>&#x9700;&#x7559;&#x610F;</span></div>
         <div class="market-workspace-stat"><strong id="market-stat-news">0</strong><span>&#x4ECA;&#x65E5;&#x65B0;&#x805E;</span></div>
       </div>
+      {% if us_margin.visible %}
+      <div id="us-margin-context" class="taiwan-margin-context us-margin-context tone-{{ us_margin.tone }}" data-market-context="us" hidden>
+        <div class="taiwan-margin-heading">
+          <strong>美股市場槓桿｜FINRA 融資餘額</strong>
+          <span class="taiwan-margin-status">{{ us_margin.status }}</span>
+        </div>
+        <strong class="taiwan-margin-value">{{ us_margin.debt_label }}</strong>
+        <div class="taiwan-margin-detail">
+          {% if us_margin.available %}<span class="taiwan-margin-metrics">月增 {{ us_margin.mom_label }} · 近 3 月 {{ us_margin.three_month_label }}{% if us_margin.has_yoy %} · 年增 {{ us_margin.yoy_label }}{% endif %}</span>{% endif %}
+          <span>{{ us_margin.detail }}</span>
+        </div>
+        <span class="taiwan-margin-source"><a href="{{ us_margin.source_url }}" target="_blank" rel="noopener noreferrer">{{ us_margin.source_label }}</a></span>
+        <details class="taiwan-margin-source" style="grid-column:1 / -1;white-space:normal;text-align:left">
+          <summary>資料範圍與更新頻率</summary>
+          <p>FINRA 會員券商客戶證券融資帳戶彙總，通常於次月第三週公布；不是即時數據，也不是帳戶或全市場維持率。缺少可比較月份時顯示 N/A，不當成零。</p>
+          {% if us_margin.available %}<p>融資帳戶可用貸方餘額 {{ us_margin.margin_credit_label }}；現金帳戶可用貸方餘額 {{ us_margin.cash_credit_label }}。來源擷取：{{ us_margin.retrieved_label }}</p>{% endif %}
+        </details>
+      </div>
+      {% endif %}
       {% if taiwan_market.visible or taiwan_margin.visible or taiwan_chips.visible %}
       <div id="taiwan-market-context" class="taiwan-market-context" data-market-context="taiwan" hidden>
         <div class="taiwan-market-heading">
@@ -5366,8 +5396,8 @@
             <tr>
               <th>代碼／公司</th>
               {% for key in valuation_keys %}
-              <th class="num{% if key not in ('last_close', 'rsi_14', 'market_cap', 'forward_pe', 'fy1_eps_revision_30d') %} valuation-secondary{% endif %}"{% if key == 'forward_pe' %} title="優先顯示 FY1 預估 P/E；無可靠預估時才顯示官方 TTM P/E"{% endif %}>{% if key == 'forward_pe' %}P/E（FY1／TTM）{% else %}{{ key|html_metric_label }}{% endif %}</th>
-              {% if key == "forward_pe" %}<th class="num valuation-primary-only">EPS（TTM→FY1）</th>{% endif %}
+              <th class="num{% if key not in ('last_close', 'rsi_14', 'market_cap', 'forward_pe', 'fy1_eps_revision_30d') %} valuation-secondary{% endif %}"{% if key == 'forward_pe' %} title="逐筆標示下一財年、未來四季 NTM 或 TTM；期間未確認的預估不顯示"{% endif %}>{% if key == 'forward_pe' %}P/E（預估期間／TTM）{% else %}{{ key|html_metric_label }}{% endif %}</th>
+              {% if key == "forward_pe" %}<th class="num valuation-primary-only">EPS（TTM／預估期間）</th>{% endif %}
               {% if key == "forward_pe" %}<th class="num valuation-primary-only" title="優先顯示較新且有來源的目標價；同日資料優先使用分析師中位目標價">共識目標</th>{% endif %}
               {% if key == "last_close" %}<th class="num">日漲跌</th>{% endif %}
               {% if key == "market_cap" %}<th class="num valuation-secondary">距高點</th>{% endif %}
@@ -5392,18 +5422,18 @@
               {% for key in valuation_keys %}
               {% set raw = item.valuation.metrics.get(key) if item.valuation else None %}
               {% set fundamental = item|fundamental_metric(key) %}
-              <td class="num{% if key not in ('last_close', 'rsi_14', 'market_cap', 'forward_pe', 'fy1_eps_revision_30d') %} valuation-secondary{% endif %} {% if key in ('trailing_pe', 'forward_pe', 'ev_to_ebitda') %}pe-{{ (pe.value if key == 'forward_pe' else raw)|pe_class }}{% endif %}{% if key == 'rsi_14' %} rsi-{{ raw|rsi_class }}{% endif %}{% if key == 'gap_percent' %} change change-{{ raw|change_class }}{% endif %}{% if key in ('fy1_eps_revision_30d', 'fy1_revenue_revision_30d', 'next_q_revenue_revision_30d') %} change change-{{ raw|eps_revision_class }}{% endif %}{% if key in ('eps_growth_pct', 'revenue_growth_pct') %} change change-{{ raw|change_class }}{% endif %}"{% if key == 'forward_pe' %} title="{{ pe.title }}"{% elif key == 'rsi_14' %} title="{{ raw|rsi_label }}"{% elif fundamental.available %} title="{{ fundamental.title }}"{% endif %}>{% if key == 'forward_pe' %}{% if pe.available %}{{ pe.value|metric_value }} <span class="muted">{{ pe.basis }}</span>{% else %}N/A{% endif %}{% elif not item.valuation %}N/A{% elif key == 'volume_vs_20d' %}{{ raw|format_ratio }}{% elif key in ('gap_percent', 'fy1_eps_revision_30d', 'fy1_revenue_revision_30d', 'next_q_revenue_revision_30d') %}{{ raw|format_pct }}{% elif key in ('atr_20_percent', 'eps_growth_pct', 'revenue_growth_pct') %}{{ raw|format_pct(sign=False) }}{% else %}{{ raw|metric_value }}{% endif %}{% if (pe.stale if key == 'forward_pe' else fundamental.stale) and key in ('market_cap', 'trailing_pe', 'forward_pe') %}<span class="valuation-fundamental-stale">資料舊</span>{% endif %}</td>
-              {% if key == "forward_pe" %}<td class="num valuation-primary-only eps-outlook" title="{{ eps.title }}"><span class="eps-outlook-values">{{ eps.value_label }}</span>{% if eps.signal_label %}<span class="eps-outlook-signal change change-{{ eps.tone }}">{{ eps.signal_label }}</span>{% endif %}{% if eps.stale %}<span class="valuation-fundamental-stale">資料舊</span>{% endif %}</td>{% endif %}
+              <td data-report-field="{{ key }}" class="num{% if key not in ('last_close', 'rsi_14', 'market_cap', 'forward_pe', 'fy1_eps_revision_30d') %} valuation-secondary{% endif %} {% if key in ('trailing_pe', 'forward_pe', 'ev_to_ebitda') %}pe-{{ (pe.value if key == 'forward_pe' else raw)|pe_class }}{% endif %}{% if key == 'rsi_14' %} rsi-{{ raw|rsi_class }}{% endif %}{% if key == 'gap_percent' %} change change-{{ raw|change_class }}{% endif %}{% if key in ('fy1_eps_revision_30d', 'fy1_revenue_revision_30d', 'next_q_revenue_revision_30d') %} change change-{{ raw|eps_revision_class }}{% endif %}{% if key in ('eps_growth_pct', 'revenue_growth_pct') %} change change-{{ raw|change_class }}{% endif %}"{% if key == 'forward_pe' %} title="{{ pe.title }}"{% elif key == 'rsi_14' %} title="{{ raw|rsi_label }}"{% elif fundamental.available %} title="{{ fundamental.title }}"{% endif %}>{% if key == 'forward_pe' %}{% if pe.available %}{{ pe.value|metric_value }} <span class="muted">{{ pe.basis }}</span>{% else %}N/A{% endif %}{% elif not item.valuation %}N/A{% elif key == 'volume_vs_20d' %}{{ raw|format_ratio }}{% elif key in ('gap_percent', 'fy1_eps_revision_30d', 'fy1_revenue_revision_30d', 'next_q_revenue_revision_30d') %}{{ raw|format_pct }}{% elif key in ('atr_20_percent', 'eps_growth_pct', 'revenue_growth_pct') %}{{ raw|format_pct(sign=False) }}{% else %}{{ raw|metric_value }}{% endif %}{% if (pe.stale if key == 'forward_pe' else fundamental.stale) and key in ('market_cap', 'trailing_pe', 'forward_pe') %}<span class="valuation-fundamental-stale">資料舊</span>{% endif %}</td>
+              {% if key == "forward_pe" %}<td data-report-field="eps" class="num valuation-primary-only eps-outlook" title="{{ eps.title }}"><span class="eps-outlook-values">{{ eps.value_label }}</span>{% if eps.signal_label %}<span class="eps-outlook-signal change change-{{ eps.tone }}">{{ eps.signal_label }}</span>{% endif %}{% if eps.stale %}<span class="valuation-fundamental-stale">資料舊</span>{% endif %}</td>{% endif %}
               {% if key == "forward_pe" %}{% set consensus = item|analyst_consensus %}<td class="num valuation-primary-only analyst-consensus-cell" data-target-upside="{% if consensus.upside is not none %}{{ consensus.upside }}{% endif %}" title="{{ consensus.title }}">{% if consensus.available %}<span>{{ consensus.target_label }}</span>{% if consensus.upside_label %}<span class="analyst-consensus-upside change change-{{ consensus.tone }}">{{ consensus.upside_label }}</span>{% endif %}{% if consensus.stale %}<span class="analyst-consensus-stale">資料舊</span>{% endif %}{% else %}<span class="muted">N/A</span>{% endif %}</td>{% endif %}
               {% if key == "last_close" %}
-              <td class="num change change-{{ chg|change_class }}">{{ chg|format_pct }}</td>
+              <td data-report-field="daily_change" class="num change change-{{ chg|change_class }}">{{ chg|format_pct }}</td>
               {% endif %}
               {% if key == "market_cap" %}
               <td class="num valuation-secondary change change-{{ fh|change_class }}">{{ fh|format_pct }}</td>
               {% endif %}
               {% endfor %}
               {% set event_display = item|earnings_display %}
-              <td class="num valuation-earnings-cell" title="{{ event_display.title }}">
+              <td data-report-field="earnings" class="num valuation-earnings-cell" title="{{ event_display.title }}">
                 <span>{{ event_display.label }}</span>
                 {% if event_display.detail %}<span class="muted" style="display:block;font-size:11px">{{ event_display.detail }}</span>{% endif %}
               </td>
@@ -5526,6 +5556,7 @@
             <div>
               <div class="ticker-symbol">{{ item.ticker.display_symbol }}<span class="market-badge">{{ item.ticker.market|market_label }}</span></div>
               <div class="ticker-name">{{ item.ticker.company_name }}<span class="currency-code">{{ item.ticker.currency }}</span></div>
+              <div data-report-field="price_provenance" class="muted price-asof">{{ item|price_provenance }}</div>
               {% set related = related_tickers.get(item.ticker.symbol, []) %}
               {% if related %}
               <div class="cross-market-links">
@@ -5568,7 +5599,7 @@
             <div class="metric">
               <span class="metric-label">財報</span>
               {% set event_display = item|earnings_display %}
-              <span class="metric-value" title="{{ event_display.title }}">{{ event_display.label }}</span>
+              <span data-report-field="earnings" class="metric-value" title="{{ event_display.title }}">{{ event_display.label }}</span>
             </div>
             <div class="metric">
               <span class="metric-label">市值</span>
@@ -8201,6 +8232,21 @@
       if (exportEarningsBtn) exportEarningsBtn.addEventListener("click", exportEarnings);
 
       setupMarketTabs();
+      const actionDeadlines = {{ action_deadlines | tojson }};
+      const expiryNote = document.getElementById("report-expiry-note");
+      let expiryTimer;
+      function updateActionExpiry() {
+        window.clearTimeout(expiryTimer);
+        const remaining = actionDeadlines[activeMarket] - Date.now();
+        const expired = remaining <= 0;
+        document.documentElement.toggleAttribute("data-expired-actions", expired);
+        expiryNote.hidden = !expired;
+        if (remaining > 0) expiryTimer = window.setTimeout(updateActionExpiry, Math.min(remaining, 60000));
+      }
+      document.addEventListener("stock-daily:market", updateActionExpiry);
+      document.addEventListener("visibilitychange", updateActionExpiry);
+      window.addEventListener("pageshow", updateActionExpiry);
+      updateActionExpiry();
       setupPins();
       setupUserState();
       setupCompare();
@@ -8984,6 +9030,8 @@
             note: noteRec ? (noteRec.note || "") : (srv.note || ""),
             revisit_date: noteRec ? (noteRec.revisit || null) : (srv.revisit_date || null),
             checklist: pick(checklists, sym, srv.checklist || []),
+            review_status: srv.review_status || "not-reviewed",
+            last_reviewed_at: srv.last_reviewed_at || null,
             bull_case: planRec ? (planRec.bull_case || "") : (srv.bull_case || ""),
             bear_case: planRec ? (planRec.bear_case || "") : (srv.bear_case || ""),
             entry_plan: planRec ? (planRec.entry_plan || "") : (srv.entry_plan || ""),
@@ -9023,6 +9071,13 @@
             throw new Error("API response: " + response.status);
           })
           .then(function (data) {
+            Object.keys(data.review_metadata || {}).forEach(function (sym) {
+              var saved = data.review_metadata[sym];
+              if (serverState[sym]) {
+                serverState[sym].review_status = saved.review_status;
+                serverState[sym].last_reviewed_at = saved.last_reviewed_at;
+              }
+            });
             saveStatus.textContent = data.message || "已同步資料庫";
             saveStatus.className = "save-status is-ok";
             saveBtn.disabled = false;

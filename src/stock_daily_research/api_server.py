@@ -3,12 +3,13 @@
 import hmac
 import json
 import sys
+from contextlib import closing
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse
 
 from .local_auth import get_or_create_local_api_token
-from .storage import init_db, import_research_state_payload
+from .storage import init_db, import_research_state_payload, load_ticker_research_states
 
 # Relative default kept as the documented DB location. Resolved against the
 # project root at runtime so the server doesn't silently create a fresh empty
@@ -180,10 +181,9 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
 
             # Connect to database and import
             try:
-                conn = init_db(_resolved_db_path())
-                import_research_state_payload(conn, research_state)
-                conn.commit()
-                conn.close()
+                with closing(init_db(_resolved_db_path())) as conn:
+                    import_research_state_payload(conn, research_state, preserve_review_metadata=True)
+                    saved = load_ticker_research_states(conn, list(research_state.get("tickers", {})))
 
                 # Send success response
                 self.send_response(200)
@@ -193,7 +193,11 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
 
                 response = {
                     "status": "success",
-                    "message": f"Saved research state for {len(research_state.get('tickers', {}))} tickers"
+                    "message": f"Saved research state for {len(research_state.get('tickers', {}))} tickers",
+                    "review_metadata": {symbol: {
+                        "review_status": state.review_status,
+                        "last_reviewed_at": state.last_reviewed_at.isoformat() if state.last_reviewed_at else None,
+                    } for symbol, state in saved.items()},
                 }
                 self.wfile.write(json.dumps(response).encode("utf-8"))
 

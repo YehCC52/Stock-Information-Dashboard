@@ -169,8 +169,8 @@ def build_daily_journal(report: DailyReport) -> dict[str, object]:
             url = article.url if article.url.startswith(("https://", "http://")) else ""
             news.append({"headline": f"{item.ticker.symbol}｜{article.title}",
                          "source": article.source, "date": article.published_at.isoformat(), "url": url})
-        events = [{"headline": f"{item.ticker.symbol}｜{earnings_display(item, report.report_date)['label']} 財報",
-                   "detail": f"{earnings_display(item, report.report_date)['detail']}；來源：{item.earnings.source}。",
+        events = [{"headline": f"{item.ticker.symbol}｜{earnings_display(item, report.report_date, report.generated_at)['label']} 財報",
+                   "detail": f"{earnings_display(item, report.report_date, report.generated_at)['detail']}；來源：{item.earnings.source}。",
                    "anchor": f"#ticker-{item.ticker.symbol.lower()}"}
                   for item in sorted(items, key=lambda i: i.earnings.earnings_date
                                      if i.earnings and i.earnings.earnings_date else date.max)
@@ -225,13 +225,15 @@ def _evidence_fingerprint(report: DailyReport) -> str:
 
 def prepare_daily_journal(report: DailyReport, source_markdown: str, review_path: Path,
                           *, source_html: str, source_brief: str,
-                          available: bool = True) -> dict[str, object]:
+                          available: bool = True, report_audit: dict | None = None) -> dict[str, object]:
     context = build_daily_journal(report)
     context["evidence_fingerprint"] = _evidence_fingerprint(report)
     context["status"] = "available" if available else "unavailable"
     context["source_markdown_sha256"] = hashlib.sha256(source_markdown.encode()).hexdigest()
     context["source_html_sha256"] = hashlib.sha256(source_html.encode()).hexdigest()
     context["source_brief_sha256"] = hashlib.sha256(source_brief.encode()).hexdigest()
+    if report_audit is not None:
+        context["report_audit"] = report_audit
     context["fingerprint"] = _fingerprint(context)
     try:
         review = json.loads(review_path.read_text(encoding="utf-8"))
@@ -336,7 +338,7 @@ def render_daily_artifacts(context: dict[str, object], directory: Path) -> dict[
     return rendered
 
 
-def validate_daily_artifacts(directory: Path, report_date: date) -> None:
+def validate_daily_artifacts(directory: Path, report_date: date) -> dict[str, object]:
     stem = report_date.isoformat()
     try:
         context = json.loads((directory / f"{stem}-daily.json").read_text(encoding="utf-8"))
@@ -360,7 +362,8 @@ def validate_daily_artifacts(directory: Path, report_date: date) -> None:
                 if (f'name="stock-daily-version" content="{context["fingerprint"]}"' not in html
                         or f"<!-- stock-daily-version: {context['fingerprint']} -->" not in md):
                     raise ValueError("日記入口或主檔版本不一致")
-    except (OSError, UnicodeError, ValueError, AttributeError) as exc:
+        return context
+    except (OSError, UnicodeError, ValueError, AttributeError, TypeError) as exc:
         raise RuntimeError(f"Daily 日記產物檢查失敗：{exc}") from exc
 
 

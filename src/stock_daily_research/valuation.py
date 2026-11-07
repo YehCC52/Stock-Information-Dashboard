@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import calendar
 from numbers import Real
 from datetime import date, datetime, timedelta, timezone
 from contextlib import contextmanager
@@ -14,6 +15,11 @@ import requests
 import yfinance as yf
 
 from .models import EarningsDate, TickerConfig, ValuationSnapshot
+from .period_contract import (
+    NASDAQ_REPORTED_MAX_AGE_MONTHS, NASDAQ_REPORTED_PERIODS, PERIOD_SCHEMA_VERSION,
+    reported_quarter_is_current, sanitize_period_metrics,
+)
+from .market_sessions import last_completed_daily_date
 
 # Explicit bound on yfinance price-history calls. yfinance defaults to 10s
 # internally; pin it here so the timeout is visible and tunable in one place.
@@ -60,7 +66,7 @@ _NASDAQ_REQUEST_LOCK = Lock()
 _nasdaq_last_request_at = 0.0
 _COINBASE_REQUEST_LOCK = Lock()
 _coinbase_last_request_at = 0.0
-TECHNICAL_HISTORY_VERSION = 3
+TECHNICAL_HISTORY_VERSION = 4
 TECHNICAL_HISTORY_PERIOD = "2y"
 MOVING_AVERAGE_PERIODS = (5, 10, 20, 60, 120, 200, 240)
 PRICE_REGIME_RESET_PCT = 50.0
@@ -136,6 +142,19 @@ def coinbase_request_gate():
     yield
 
 
+def completed_daily_history(history: Any, market: str, instant: datetime):
+    if history is None or history.empty:
+        return history
+    if "Close" in history.columns:
+        closes = pd.to_numeric(history["Close"], errors="coerce")
+        history = history.loc[closes.map(lambda value: math.isfinite(value) and value > 0)]
+    dates = history.index
+    if getattr(dates, "tz", None) is not None:
+        zone = "UTC" if market == "crypto" else "America/New_York" if market == "us" else "Asia/Taipei"
+        dates = dates.tz_convert(zone)
+    return history.loc[dates.date <= last_completed_daily_date(market, instant)]
+
+
 def fetch_nasdaq_us_price_valuation(
     ticker: TickerConfig,
     *,
@@ -153,7 +172,7 @@ def fetch_nasdaq_us_price_valuation(
         raise ValueError("Nasdaq public history fallback supports US tickers only")
 
     retrieved_at = datetime.now(timezone.utc)
-    requested_end = as_of or retrieved_at.date()
+    requested_end = min(as_of or retrieved_at.date(), last_completed_daily_date(ticker.market, retrieved_at))
     requested_start = requested_end - timedelta(days=730)
     params = {
         "assetclass": "stocks",
@@ -175,6 +194,9 @@ def fetch_nasdaq_us_price_valuation(
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("Nasdaq public history returned an unexpected response") from exc
     history = _nasdaq_history_to_frame(rows)
+    # Respect the requested cutoff even if the endpoint ignores its date filter.
+    if not history.empty:
+        history = history.loc[history.index.date <= requested_end]
     if history.empty:
         raise ValueError(f"Nasdaq public history returned no usable daily prices for {ticker.symbol}")
 
@@ -190,8 +212,9 @@ def fetch_nasdaq_us_price_valuation(
     metrics.update(technical)
     metrics["last_close"] = valid_closes[-1]
     metrics["previous_close"] = valid_closes[-2] if len(valid_closes) >= 2 else None
-    highs = [_finite_float(value) for value in history["High"].tolist()]
-    lows = [_finite_float(value) for value in history["Low"].tolist()]
+    recent = history.loc[history.index.date > requested_end - timedelta(weeks=52)]
+    highs = [_finite_float(value) for value in recent["High"].tolist()]
+    lows = [_finite_float(value) for value in recent["Low"].tolist()]
     valid_highs = [value for value in highs if value is not None and value > 0]
     valid_lows = [value for value in lows if value is not None and value > 0]
     metrics["fifty_two_week_high"] = max(valid_highs) if valid_highs else None
@@ -222,7 +245,7 @@ def fetch_yahoo_chart_price_valuation(
     unavailable until a suitable provider or dated cache is available.
     """
     retrieved_at = datetime.now(timezone.utc)
-    requested_end = as_of or retrieved_at.date()
+    requested_end = min(as_of or retrieved_at.date(), last_completed_daily_date(ticker.market, retrieved_at))
     period1 = datetime.combine(
         requested_end - timedelta(days=800),
         datetime.min.time(),
@@ -264,7 +287,12 @@ def fetch_yahoo_chart_price_valuation(
         raise ValueError(f"Yahoo chart returned no rows on or before {requested_end.isoformat()}")
 
     technical = technical_indicators_from_history(history)
-    closes = [_finite_float(value) for value in history["Close"].tolist()]
+    # Display actual traded closes, retaining adjusted OHLC only for technicals.
+    # In particular, never promote metadata/extended-hours quotes to a close
+    # when the daily row is missing or the session is still open.
+    traded = _yahoo_chart_to_frame(timestamps, quote, [])
+    traded = traded.loc[traded.index.isin(history.index)]
+    closes = [_finite_float(value) for value in traded["Close"].tolist()]
     valid_closes = [value for value in closes if value is not None and value > 0]
     if not valid_closes:
         raise ValueError(f"Yahoo chart returned no usable close for {ticker.symbol}")
@@ -275,7 +303,8 @@ def fetch_yahoo_chart_price_valuation(
     metrics.update(technical)
     metrics["last_close"] = valid_closes[-1]
     metrics["previous_close"] = valid_closes[-2] if len(valid_closes) >= 2 else None
-    recent = history.tail(252)
+    metrics["price_basis"] = "completed_daily_close"
+    recent = traded.tail(252)
     highs = [_finite_float(value) for value in recent["High"].tolist()]
     lows = [_finite_float(value) for value in recent["Low"].tolist()]
     valid_highs = [value for value in highs if value is not None and value > 0]
@@ -327,7 +356,11 @@ def fetch_nasdaq_us_fundamentals(ticker: TickerConfig) -> ValuationSnapshot:
     except (requests.RequestException, ValueError) as exc:
         errors.append(exc)
 
-    if not metrics:
+    usable_fields = {
+        "market_cap", "analyst_target_mean", "sector", "industry", "ttm_eps", "forward_eps",
+        "latest_reported_eps", "latest_eps_estimate", "latest_eps_surprise_pct",
+    }
+    if not any(metrics.get(key) is not None for key in usable_fields):
         detail = "; ".join(str(error) for error in errors) or "no usable fields"
         raise ValueError(f"Nasdaq public fundamentals returned no usable fields: {detail}")
     return ValuationSnapshot(
@@ -447,7 +480,7 @@ def fetch_coinbase_crypto_price_valuation(
         raise ValueError(f"Coinbase public fallback has no configured product for {ticker.symbol}")
 
     retrieved_at = datetime.now(timezone.utc)
-    requested_end = as_of or retrieved_at.date()
+    requested_end = min(as_of or retrieved_at.date(), last_completed_daily_date("crypto", retrieved_at))
     requested_start = requested_end - timedelta(days=730)
     rows: list[Any] = []
     chunk_start = requested_start
@@ -607,40 +640,98 @@ def _nasdaq_eps_metrics(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(rows, list):
         raise ValueError("Nasdaq public EPS did not include a row list")
 
-    previous: list[tuple[float, float | None]] = []
-    upcoming: list[float] = []
+    quarters: dict[str, dict[int, tuple[float | None, float | None]]] = {
+        "previousquarter": {}, "upcomingquarter": {},
+    }
+    undated: set[str] = set()
+    observed = datetime.now(timezone.utc)
+    observed_serial = observed.year*12+observed.month-1
     for row in rows:
         if not isinstance(row, dict):
             continue
         row_type = str(row.get("type", "")).lower()
-        earnings = _finite_float(row.get("earnings"))
-        consensus = _finite_float(row.get("consensus"))
-        if row_type == "previousquarter" and earnings is not None:
-            previous.append((earnings, consensus))
-        elif row_type == "upcomingquarter" and consensus is not None:
-            # Zero and negative consensus values are valid GAAP forecasts.
-            # Dropping them makes loss-making companies look as if their
-            # forecast were unavailable, and also drops a valid zero first
-            # quarter (which then prevents a complete four-quarter FY sum).
-            upcoming.append(consensus)
+        if row_type not in quarters:
+            continue
+        raw_period = str(row.get("period") or "").strip()
+        match = re.fullmatch(r"([A-Za-z]+)\s+(\d{4})", raw_period)
+        months = {name.lower(): number for names in (calendar.month_abbr, calendar.month_name)
+                  for number, name in enumerate(names) if number}
+        month = months.get(match.group(1).lower()) if match else None
+        if match is None or month is None:
+            undated.add(row_type)
+            continue
+        serial = int(match.group(2))*12 + month-1
+        if row_type == "previousquarter" and serial > observed_serial:
+            undated.add(row_type)
+            continue
+        earnings = None if isinstance(row.get("earnings"), bool) else _finite_float(row.get("earnings"))
+        consensus = None if isinstance(row.get("consensus"), bool) else _finite_float(row.get("consensus"))
+        if serial in quarters[row_type] and quarters[row_type][serial] != (earnings, consensus):
+            raise ValueError("Nasdaq EPS contains conflicting observations for one quarter")
+        quarters[row_type][serial] = (earnings, consensus)
+    if set(quarters["previousquarter"]) & set(quarters["upcomingquarter"]):
+        raise ValueError("Nasdaq EPS assigns one quarter to both actual and forecast periods")
 
-    metrics: dict[str, Any] = {}
-    if len(previous) >= 4:
-        metrics["ttm_eps"] = round(sum(value for value, _ in previous[:4]), 4)
-    if len(upcoming) >= 4:
-        forward_eps = round(sum(upcoming[:4]), 4)
-        metrics["forward_eps"] = forward_eps
-        metrics["next_fy_eps"] = forward_eps
-    if previous:
-        latest_eps, latest_estimate = previous[0]
+    previous = sorted(quarters["previousquarter"].items())
+    upcoming = sorted(quarters["upcomingquarter"].items())
+    reported = [(serial, values) for serial, values in previous if values[0] is not None]
+    # A fresh HTTP response can still contain years-old fiscal observations.
+    # This is a conservative source-freshness policy, not a filing deadline:
+    # allow annual-report lag (including foreign issuers) while refusing to
+    # promote an obsolete quarter series to current TTM/latest EPS.
+    reported_period = None
+    if reported:
+        year, month = divmod(reported[-1][0], 12)
+        reported_period = f"{year:04d}-{month+1:02d}"
+    reported_current = reported_quarter_is_current(reported_period, observed.date())
+    periods: dict[str, str] = {}
+    metrics: dict[str, Any] = {"period_schema_version": PERIOD_SCHEMA_VERSION, "metric_periods": periods}
+    if reported_period:
+        metrics["reported_eps_period"] = reported_period
+        metrics["reported_eps_observed_on"] = observed.date().isoformat()
+        metrics["reported_eps_age_months"] = observed_serial-reported[-1][0]
+    if (reported and not reported_current) or "previousquarter" in undated:
+        metrics["unverified_period_fields"] = [
+            "ttm_eps", "latest_reported_eps", "latest_eps_estimate", "latest_eps_surprise_pct",
+        ]
+        detail = (f"最近實際財務期間為 {reported_period}，超過 {NASDAQ_REPORTED_MAX_AGE_MONTHS} 個月來源新鮮度上限"
+                  if reported and not reported_current else "實際季度日期含未來或無法辨識的期間")
+        metrics["period_warnings"] = [f"Nasdaq 已公布 EPS 期間未確認：{detail}；本次不作目前 TTM 或最新季度數值。"]
+
+    def complete_four(selected, value_index):
+        return (len(selected) == 4
+                and all(selected[i][0]-selected[i-1][0] == 3 for i in range(1, 4))
+                and all(values[value_index] is not None for _, values in selected))
+
+    if reported_current and "previousquarter" not in undated and complete_four(previous[-4:], 0):
+        metrics["ttm_eps"] = round(sum(values[0] for _, values in previous[-4:]), 4)
+        periods["ttm_eps"] = "TTM"
+    if ("upcomingquarter" not in undated and complete_four(upcoming[:4], 1)
+            # Consecutive labels establish a rolling horizon only when the
+            # first forecast is the quarter ending in the observation month
+            # or its next two months. An old/remote four-quarter response is
+            # not NTM merely because its rows are marked UpcomingQuarter.
+            and observed_serial <= upcoming[0][0] <= observed_serial+2
+            and (not previous or upcoming[0][0] == previous[-1][0]+3)):
+        # This is a rolling four-quarter forecast, never an annual fiscal
+        # estimate. The endpoint does not establish a GAAP/normalized basis.
+        metrics["forward_eps"] = round(sum(values[1] for _, values in upcoming[:4]), 4)
+        periods["forward_eps"] = "NTM"
+    if reported_current and "previousquarter" not in undated:
+        _, (latest_eps, latest_estimate) = reported[-1]
         metrics["latest_reported_eps"] = latest_eps
+        periods["latest_reported_eps"] = "LATEST_REPORTED_QUARTER"
         if latest_estimate is not None:
             metrics["latest_eps_estimate"] = latest_estimate
+            periods["latest_eps_estimate"] = "LATEST_REPORTED_QUARTER"
             if latest_estimate != 0:
                 metrics["latest_eps_surprise_pct"] = round(
                     (latest_eps - latest_estimate) / abs(latest_estimate) * 100.0,
                     2,
                 )
+                periods["latest_eps_surprise_pct"] = "LATEST_REPORTED_QUARTER"
+    if reported_current:
+        metrics["reported_eps_periods"] = {key: reported_period for key in NASDAQ_REPORTED_PERIODS if key in metrics}
     return metrics
 
 
@@ -746,24 +837,28 @@ def _fetch_yfinance_valuation(ticker: TickerConfig) -> ValuationSnapshot:
     else:
         metrics.update(empty_analyst_target_metrics())
     if ticker.has_earnings:
-        metrics.update(fetch_yfinance_eps_metrics(yf_ticker, metrics))
+        estimates = fetch_yfinance_eps_metrics(yf_ticker, metrics)
+        periods = {**metrics.get("metric_periods", {}), **estimates.get("metric_periods", {})}
+        metrics.update(estimates)
+        metrics["metric_periods"] = periods
     else:
         # Assets without fundamentals have no analyst estimates; keep the keys so downstream
         # consumers see a consistent metrics shape.
         metrics.update(empty_estimate_metrics())
-    technical = fetch_technical_indicators(yf_ticker)
+    technical = fetch_technical_indicators(yf_ticker, market=ticker.market, as_of=retrieved_at)
     metrics.update(technical)
-    chart_closes = technical.get("chart_close_60")
-    if isinstance(chart_closes, list) and chart_closes:
-        if _finite_float(metrics.get("last_close")) is None:
-            metrics["last_close"] = _finite_float(chart_closes[-1])
-        if len(chart_closes) >= 2 and _finite_float(metrics.get("previous_close")) is None:
-            metrics["previous_close"] = _finite_float(chart_closes[-2])
+    close = _finite_float(metrics.get("last_close"))
+    for pe_key, eps_key in (("trailing_pe", "ttm_eps"), ("forward_pe", "forward_eps")):
+        eps = _finite_float(metrics.get(eps_key))
+        # Quote-summary multiples may use an intraday price. Match the
+        # displayed completed close whenever the denominator is available.
+        if eps is not None:
+            metrics[pe_key] = close/eps if close is not None and eps > 0 else None
     return ValuationSnapshot(
         ticker=ticker.symbol,
         as_of_date=retrieved_at.date(),
         source="yfinance",
-        metrics=metrics,
+        metrics=sanitize_period_metrics(metrics, "yfinance"),
         retrieved_at=retrieved_at,
     )
 
@@ -796,13 +891,45 @@ def fetch_moving_averages(
 def fetch_technical_indicators(
     yf_ticker: Any,
     period: str = TECHNICAL_HISTORY_PERIOD,
+    *,
+    market: str | None = None,
+    as_of: datetime | None = None,
 ) -> dict[str, Any]:
     empty = empty_technical_indicators()
+    if market is not None:
+        empty.update({"last_close": None, "previous_close": None,
+                      "fifty_two_week_high": None, "fifty_two_week_low": None})
     try:
-        hist = yf_ticker.history(period=period, auto_adjust=True, timeout=YF_HISTORY_TIMEOUT)
+        hist = yf_ticker.history(period=period, auto_adjust=market is None, timeout=YF_HISTORY_TIMEOUT)
     except Exception:
         return empty
-    return technical_indicators_from_history(hist)
+    if market is None:
+        return technical_indicators_from_history(hist)
+    instant = as_of or datetime.now(timezone.utc)
+    hist = completed_daily_history(hist, market, instant)
+    if hist is None or hist.empty or "Close" not in hist.columns:
+        return empty
+    # Display completed traded closes; adjusted OHLC is for technicals only.
+    adjusted = hist.copy()
+    if "Adj Close" in adjusted.columns:
+        factor = pd.to_numeric(adjusted["Adj Close"], errors="coerce") / pd.to_numeric(adjusted["Close"], errors="coerce")
+        factor = factor.where(factor.map(lambda x: math.isfinite(x) and x > 0), 1.0)
+        for key in ("Open", "High", "Low", "Close"):
+            if key in adjusted.columns:
+                adjusted[key] = pd.to_numeric(adjusted[key], errors="coerce") * factor
+    metrics = technical_indicators_from_history(adjusted)
+    recent = hist.loc[hist.index.date > last_completed_daily_date(market, instant)-timedelta(weeks=52)]
+    highs = [_finite_float(x) for x in recent.get("High", [])]
+    lows = [_finite_float(x) for x in recent.get("Low", [])]
+    metrics.update({
+        "last_close": _finite_float(hist["Close"].iloc[-1]),
+        "previous_close": _finite_float(hist["Close"].iloc[-2]) if len(hist) >= 2 else None,
+        "fifty_two_week_high": max((x for x in highs if x is not None and x > 0), default=None),
+        "fifty_two_week_low": min((x for x in lows if x is not None and x > 0), default=None),
+        "price_basis": "completed_daily_close",
+        "price_history_as_of_date": hist.index[-1].date().isoformat(),
+    })
+    return metrics
 
 
 def empty_technical_indicators() -> dict[str, Any]:
@@ -1390,83 +1517,90 @@ def fetch_yfinance_analyst_targets(
     return metrics
 
 
-def fetch_yfinance_eps_metrics(yf_ticker: Any, base_metrics: dict[str, Any] | None = None) -> dict[str, float | None]:
-    """Fetch EPS estimate and revision metrics from yfinance's analysis tables.
+def fetch_yfinance_eps_metrics(yf_ticker: Any, base_metrics: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Keep each analyst field attached to its actual source period.
 
-    Static EPS fields come from quote info, while next-FY estimate / revisions
-    are best-effort from the analysis scraper. Missing analysis data degrades to
-    N/A because yfinance can be inconsistent by ticker and region.
+    Quote-level forward EPS has no demonstrated fiscal horizon. Only an
+    explicit +1y row supplies next-year fields; +1q alone supplies next-quarter
+    revenue. A current-year row or TTM value cannot substitute for either.
     """
-    metrics = empty_estimate_metrics()
+    metrics: dict[str, Any] = empty_estimate_metrics()
+    periods: dict[str, str] = {}
+
+    def number(value):
+        return None if isinstance(value, bool) else _finite_float(value)
+
+    def put(key, value, period):
+        value = number(value)
+        if value is not None:
+            metrics[key] = value
+            periods[key] = period
+
+    def comparable(left, right):
+        if left is None or right is None:
+            return False
+        return all(_row_get(left, key) == _row_get(right, key) for key in ("currency", "methodology"))
 
     estimate = _safe_dataframe(lambda: yf_ticker.get_earnings_estimate())
     if estimate is None:
         estimate = _safe_dataframe(lambda: getattr(yf_ticker, "earnings_estimate", None))
-    if estimate is not None:
-        row = _estimate_row(estimate, "+1y")
-        if row is None:
-            row = _estimate_row(estimate, "0y")
-        if row is not None:
-            metrics["next_fy_eps"] = _clean_float(_row_get(row, "avg"))
-            growth = _clean_float(_row_get(row, "growth"))
-            if growth is not None:
-                metrics["eps_growth_pct"] = round(growth * 100.0, 2)
+    annual_row = _estimate_row(estimate, "+1y")
+    current_row = _estimate_row(estimate, "0y")
+    if annual_row is not None:
+        put("next_fy_eps", _row_get(annual_row, "avg"), "NEXT_FY")
+        current_eps = number(_row_get(current_row, "avg"))
+        next_eps = number(_row_get(annual_row, "avg"))
+        if comparable(annual_row, current_row) and current_eps is not None and current_eps > 0 and next_eps is not None:
+            put("eps_growth_pct", round((next_eps-current_eps)/current_eps*100, 2), "NEXT_FY_VS_CURRENT_FY")
 
-    trend = _safe_dataframe(lambda: getattr(yf_ticker._analysis, "eps_trend", None))
-    if trend is not None:
-        row = _estimate_row(trend, "+1y")
-        if row is None:
-            row = _estimate_row(trend, "0y")
-        if row is not None:
-            current = _clean_float(_row_get(row, "current"))
-            ago_30 = _clean_float(_row_get(row, "30daysAgo"))
-            if current is not None and ago_30 not in (None, 0):
-                metrics["fy1_eps_revision_30d"] = round((current - ago_30) / abs(ago_30) * 100.0, 2)
-            if metrics["next_fy_eps"] is None and current is not None:
-                metrics["next_fy_eps"] = current
+    trend = _safe_dataframe(lambda: yf_ticker.get_eps_trend())
+    if trend is None:
+        trend = _safe_dataframe(lambda: getattr(yf_ticker._analysis, "eps_trend", None))
+    trend_row = _estimate_row(trend, "+1y")
+    if trend_row is not None:
+        current = number(_row_get(trend_row, "current"))
+        ago_30 = number(_row_get(trend_row, "30daysAgo"))
+        # Refuse conflicting current values rather than mix two snapshots.
+        consistent = metrics["next_fy_eps"] is None or (current is not None and math.isclose(current, metrics["next_fy_eps"], abs_tol=1e-8))
+        if consistent and current is not None and ago_30 not in (None, 0):
+            put("fy1_eps_revision_30d", round((current-ago_30)/abs(ago_30)*100, 2), "NEXT_FY")
+        if metrics["next_fy_eps"] is None:
+            put("next_fy_eps", current, "NEXT_FY")
 
-    revisions = _safe_dataframe(lambda: getattr(yf_ticker._analysis, "eps_revisions", None))
-    if revisions is not None:
-        row = _estimate_row(revisions, "+1y")
-        if row is None:
-            row = _estimate_row(revisions, "0y")
-        if row is not None:
-            metrics["fy1_eps_revision_up_30d"] = _clean_float(_row_get(row, "upLast30days"))
-            metrics["fy1_eps_revision_down_30d"] = _clean_float(_row_get(row, "downLast30days"))
+    revisions = _safe_dataframe(lambda: yf_ticker.get_eps_revisions())
+    if revisions is None:
+        revisions = _safe_dataframe(lambda: getattr(yf_ticker._analysis, "eps_revisions", None))
+    revision_row = _estimate_row(revisions, "+1y")
+    for key, column in (("fy1_eps_revision_up_30d", "upLast30days"), ("fy1_eps_revision_down_30d", "downLast30days")):
+        count = number(_row_get(revision_row, column))
+        if count is not None and count >= 0:
+            put(key, count, "NEXT_FY")
 
     revenue = _safe_dataframe(lambda: getattr(yf_ticker, "revenue_estimate", None))
     if revenue is None:
         revenue = _safe_dataframe(lambda: yf_ticker.get_revenue_estimate())
-    if revenue is not None:
-        q_row = _estimate_row(revenue, "+1q")
-        if q_row is None:
-            q_row = _estimate_row(revenue, "0q")
-        if q_row is not None:
-            metrics["next_q_revenue"] = _clean_float(_row_get(q_row, "avg"))
-            q_growth = _clean_float(_row_get(q_row, "growth"))
-            if q_growth is not None:
-                metrics["next_q_revenue_growth_pct"] = round(q_growth * 100.0, 2)
+    q_row = _estimate_row(revenue, "+1q")
+    if q_row is not None:
+        put("next_q_revenue", _row_get(q_row, "avg"), "NEXT_QUARTER")
+        q_growth = number(_row_get(q_row, "growth"))
+        if q_growth is not None:
+            put("next_q_revenue_growth_pct", q_growth*100, "NEXT_QUARTER")
+    annual_revenue = _estimate_row(revenue, "+1y")
+    current_revenue = _estimate_row(revenue, "0y")
+    if annual_revenue is not None:
+        put("next_fy_revenue", _row_get(annual_revenue, "avg"), "NEXT_FY")
+        next_value = number(_row_get(annual_revenue, "avg"))
+        current_value = number(_row_get(current_revenue, "avg"))
+        if comparable(annual_revenue, current_revenue) and next_value is not None and current_value is not None and current_value > 0:
+            put("revenue_growth_pct", round((next_value-current_value)/current_value*100, 2), "NEXT_FY_VS_CURRENT_FY")
 
-        row = _estimate_row(revenue, "+1y")
-        if row is None:
-            row = _estimate_row(revenue, "0y")
-        if row is not None:
-            metrics["next_fy_revenue"] = _clean_float(_row_get(row, "avg"))
-            growth = _clean_float(_row_get(row, "growth"))
-            if growth is not None:
-                metrics["revenue_growth_pct"] = round(growth * 100.0, 2)
-
-    base = base_metrics or {}
-    if metrics["next_fy_eps"] is None:
-        metrics["next_fy_eps"] = _clean_float(base.get("forward_eps"))
-    if metrics["eps_growth_pct"] is None:
-        ttm = _clean_float(base.get("ttm_eps"))
-        next_fy = metrics["next_fy_eps"]
-        if ttm not in (None, 0) and next_fy is not None:
-            metrics["eps_growth_pct"] = round((next_fy - ttm) / abs(ttm) * 100.0, 2)
-
-    metrics.update(fetch_yfinance_post_earnings_metrics(yf_ticker))
-
+    post = fetch_yfinance_post_earnings_metrics(yf_ticker)
+    metrics.update(post)
+    for key, value in post.items():
+        if value is not None:
+            periods[key] = "LATEST_REPORTED_QUARTER"
+    metrics["period_schema_version"] = PERIOD_SCHEMA_VERSION
+    metrics["metric_periods"] = periods
     return metrics
 
 
@@ -1485,8 +1619,9 @@ def fetch_yfinance_post_earnings_metrics(yf_ticker: Any) -> dict[str, float | No
     row = _latest_record(history)
     if row:
         metrics["latest_reported_eps"] = _first_float(row, ("epsActual", "reportedEPS", "Reported EPS", "actual"))
-        metrics["latest_eps_estimate"] = _first_float(row, ("epsEstimate", "EPS Estimate", "estimate"))
-        surprise = _first_float(row, ("surprisePercent", "Surprise(%)", "epsSurprisePercent"))
+        reported_eps = metrics["latest_reported_eps"]
+        metrics["latest_eps_estimate"] = _first_float(row, ("epsEstimate", "EPS Estimate", "estimate")) if reported_eps is not None else None
+        surprise = _first_float(row, ("surprisePercent", "Surprise(%)", "epsSurprisePercent")) if reported_eps is not None else None
         if surprise is None:
             actual = metrics["latest_reported_eps"]
             estimate = metrics["latest_eps_estimate"]
@@ -1494,8 +1629,9 @@ def fetch_yfinance_post_earnings_metrics(yf_ticker: Any) -> dict[str, float | No
                 surprise = (actual - estimate) / abs(estimate) * 100.0
         metrics["latest_eps_surprise_pct"] = round(surprise, 2) if surprise is not None else None
         metrics["latest_reported_revenue"] = _first_float(row, ("reportedRevenue", "Reported Revenue", "revenueActual"))
-        metrics["latest_revenue_estimate"] = _first_float(row, ("revenueEstimate", "Revenue Estimate", "revenueAverage"))
-        revenue_surprise = _first_float(row, ("revenueSurprisePercent", "Revenue Surprise(%)", "revenueSurprisePct"))
+        reported_revenue = metrics["latest_reported_revenue"]
+        metrics["latest_revenue_estimate"] = _first_float(row, ("revenueEstimate", "Revenue Estimate", "revenueAverage")) if reported_revenue is not None else None
+        revenue_surprise = _first_float(row, ("revenueSurprisePercent", "Revenue Surprise(%)", "revenueSurprisePct")) if reported_revenue is not None else None
         if revenue_surprise is None:
             actual_revenue = metrics["latest_reported_revenue"]
             estimate_revenue = metrics["latest_revenue_estimate"]
@@ -1507,14 +1643,20 @@ def fetch_yfinance_post_earnings_metrics(yf_ticker: Any) -> dict[str, float | No
     if dates is None:
         dates = _safe_dataframe(lambda: getattr(yf_ticker, "earnings_dates", None))
     date_row = _latest_record(dates)
-    if date_row:
-        if metrics["latest_reported_eps"] is None:
-            metrics["latest_reported_eps"] = _first_float(date_row, ("Reported EPS", "reportedEPS", "epsActual"))
-        if metrics["latest_eps_estimate"] is None:
-            metrics["latest_eps_estimate"] = _first_float(date_row, ("EPS Estimate", "epsEstimate"))
-        if metrics["latest_eps_surprise_pct"] is None:
-            surprise = _first_float(date_row, ("Surprise(%)", "surprisePercent"))
-            metrics["latest_eps_surprise_pct"] = round(surprise, 2) if surprise is not None else None
+    date_actual = _first_float(date_row, ("Reported EPS", "reportedEPS", "epsActual")) if date_row else None
+    if date_row and date_actual is not None and metrics["latest_reported_eps"] is None:
+        # History dates identify fiscal quarters; earnings-date rows identify
+        # announcements. Neither equal EPS nor equal calendar dates proves
+        # that the APIs refer to the same quarter. Keep the EPS triplet from
+        # one actual record instead of filling missing history values from a
+        # possibly different earnings announcement.
+        metrics["latest_reported_eps"] = date_actual
+        estimate = _first_float(date_row, ("EPS Estimate", "epsEstimate"))
+        metrics["latest_eps_estimate"] = estimate
+        surprise = _first_float(date_row, ("Surprise(%)", "surprisePercent"))
+        if surprise is None and estimate not in (None, 0):
+            surprise = (date_actual-estimate) / abs(estimate) * 100.0
+        metrics["latest_eps_surprise_pct"] = round(surprise, 2) if surprise is not None else None
 
     return metrics
 
@@ -1540,7 +1682,7 @@ def _latest_record(df: Any | None) -> dict[str, Any] | None:
     past = [row for row in records if sort_key(row)[0] == 0]
     if past:
         return sorted(past, key=lambda row: sort_key(row)[1], reverse=True)[0]
-    return records[0]
+    return None
 
 
 def _first_float(row: dict[str, Any], keys: tuple[str, ...]) -> float | None:
@@ -1566,6 +1708,8 @@ def _safe_dataframe(fetcher: Any) -> Any | None:
 def _estimate_row(df: Any, label: str) -> Any | None:
     try:
         if label in df.index:
+            if sum(value == label for value in df.index) != 1:
+                return None
             return df.loc[label]
     except Exception:
         return None
@@ -1580,8 +1724,8 @@ def _row_get(row: Any, key: str) -> Any:
 
 
 def _clean_float(value: Any) -> float | None:
-    if isinstance(value, Real):
-        if isinstance(value, float) and math.isnan(value):
+    if isinstance(value, Real) and not isinstance(value, bool):
+        if not math.isfinite(float(value)):
             return None
         return float(value)
     return None
@@ -1606,11 +1750,21 @@ def normalize_yfinance_metrics(info: dict[str, Any]) -> dict[str, Any]:
         metrics["last_close"] = info.get("previousClose") or info.get("currentPrice")
     if metrics.get("previous_close") is None:
         metrics["previous_close"] = info.get("previousClose")
-    return {key: _clean_metric(value) for key, value in metrics.items()}
+    metrics = {key: _clean_metric(value) for key, value in metrics.items()}
+    # Quote-level forward fields do not establish a fiscal/rolling horizon.
+    # Explicit analysis tables or validated quarter periods supply forecasts.
+    metrics["forward_eps"] = None
+    metrics["forward_pe"] = None
+    metrics["period_schema_version"] = PERIOD_SCHEMA_VERSION
+    metrics["metric_periods"] = {
+        key: "TTM" for key in ("ttm_eps", "trailing_pe")
+        if _finite_float(metrics.get(key)) is not None
+    }
+    return metrics
 
 
 def _clean_metric(value: Any) -> Any:
-    if isinstance(value, float) and math.isnan(value):
+    if isinstance(value, bool) or (isinstance(value, Real) and not math.isfinite(float(value))):
         return None
     return value
 

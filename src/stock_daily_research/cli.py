@@ -43,6 +43,7 @@ def main() -> None:
     parser.add_argument("--no-news", action="store_true", help="Skip online news fetching.")
     parser.add_argument("--no-valuation", action="store_true", help="Skip yfinance valuation and earnings fetching.")
     parser.add_argument("--no-macro", action="store_true", help="Skip official macro calendar fetching.")
+    parser.add_argument("--no-us-margin", action="store_true", help="Skip FINRA monthly US market-leverage data and its cache.")
     parser.add_argument(
         "--offline",
         action="store_true",
@@ -91,6 +92,7 @@ def main() -> None:
         history_days=max(7, int(args.history_days)),
         offline=args.offline,
         strict_integrity=args.strict_integrity,
+        fetch_us_margin=not args.no_us_margin,
     )
     print(f"Generated report for {report.report_date.isoformat()} in {report_output_dir(args.output_dir, report.report_date)}")
     print(f"Daily 重點日記：{report_output_dir(args.output_dir, report.report_date) / (report.report_date.isoformat() + '-daily.html')}")

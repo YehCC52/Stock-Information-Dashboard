@@ -290,6 +290,8 @@ powershell -ExecutionPolicy Bypass -File scripts\register_daily_task.ps1 -Time 0
 - BLS: official selected-release calendar for NFP, CPI, and PPI, with BLS-specific and built-in fallback schedules
 - X/Twitter: manual input only; this MVP does not call paid or usage-billed X APIs
 
+市場槓桿風險依市場分開呈現：台股是 TWSE 上市市場融資維持率估算（不含上櫃），美股是 FINRA 會員券商客戶證券融資帳戶的月度餘額、月增減與近三月變化。美股統計通常於次月第三週公布，不會被標為每日全市場維持率。資料有 SQLite 快取與保留原月份的備援；可用 `--no-us-margin` 停用 FINRA 資料。詳見 [市場槓桿資料說明](docs/market-leverage.md)。
+
 ## Telegram Summary
 
 Telegram summary can include:

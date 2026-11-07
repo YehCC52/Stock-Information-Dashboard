@@ -16,8 +16,13 @@ from .data_quality import confidence as data_quality_confidence
 from .models import TradeFill, TradeJournalEntry
 from .models import DailyReport, MARKET_LABELS, MarketContext, NewsArticle, PositionConfig, PortfolioSettings, PostEarningsReview, PremarketMove, TickerHistoryPoint, TickerReport, TickerResearchState
 from .news import EVENT_LABELS, normalize_title
-from .earnings import schedule_priority, report_earnings_date
+from .earnings import schedule_priority, report_earnings_date, schedule_has_passed
+from .market_sessions import execution_price_integrity, next_session_close
 from .valuation import format_metric_value
+from .period_contract import (
+    validated_report, validated_ticker, sanitize_period_metrics, metric_period, PERIOD_REQUIREMENTS, NASDAQ_REPORTED_PERIODS,
+)
+from .us_margin import FINRA_MARGIN_URL, month_end
 
 
 DEFAULT_MAX_SINGLE_WEIGHT = 15.0  # single-name weight % above which My Book flags concentration
@@ -106,12 +111,12 @@ HTML_METRIC_LABELS = {
     "forward_eps": "Forward EPS（NTM）",
     "next_fy_eps": "下一財年 EPS",
     "eps_growth_pct": "EPS 成長",
-    "fy1_eps_revision_30d": "FY1 EPS 修正 30D",
+    "fy1_eps_revision_30d": "下一財年 EPS 修正 30D",
     "next_q_revenue": "下季營收",
     "next_q_revenue_growth_pct": "下季營收成長",
     "next_fy_revenue": "下一財年營收",
     "revenue_growth_pct": "營收成長",
-    "fy1_revenue_revision_30d": "FY1 營收修正 30D",
+    "fy1_revenue_revision_30d": "下一財年營收修正 30D",
     "next_q_revenue_revision_30d": "下季營收修正 30D",
     "latest_eps_surprise_pct": "最近 EPS 驚喜",
     "latest_revenue_surprise_pct": "最近營收驚喜",
@@ -200,6 +205,7 @@ def _build_environment(template_dir: str | Path | None = None, *, autoescape_htm
 
 
 def render_markdown_report(report: DailyReport, template_dir: str | Path | None = None) -> str:
+    report = validated_report(report)
     env = _build_environment(template_dir)
     env.filters["earnings_delta"] = lambda item: earnings_delta(item, report.report_date)
     template = env.get_template("daily_report.md.j2")
@@ -208,6 +214,7 @@ def render_markdown_report(report: DailyReport, template_dir: str | Path | None 
         metric_labels=METRIC_LABELS,
         taiwan_market=taiwan_market_pulse_view(report),
         taiwan_margin=taiwan_margin_maintenance_view(report),
+        us_margin=us_margin_view(report),
         taiwan_chips=taiwan_chip_view(report),
     )
 
@@ -217,13 +224,15 @@ def render_html_report(
     template_dir: str | Path | None = None,
     local_api_token: str = "",
 ) -> str:
+    report = validated_report(report)
     env = _build_environment(template_dir, autoescape_html=True)
     env.filters["pe_class"] = pe_class
     env.filters["earnings_urgency"] = lambda value: earnings_urgency(value, report.report_date)
     env.filters["earnings_urgency_label"] = lambda value: earnings_urgency_label(value, report.report_date)
     env.filters["days_until"] = lambda value: days_until(value, report.report_date)
     env.filters["earnings_delta"] = lambda item: earnings_delta(item, report.report_date)
-    env.filters["earnings_display"] = lambda item: earnings_display(item, report.report_date)
+    env.filters["earnings_display"] = lambda item: earnings_display(item, report.report_date, report.generated_at)
+    env.filters["price_provenance"] = price_provenance
     env.filters["zh_text"] = zh_text
     env.filters["position_status_label"] = position_status_label
     env.filters["review_status_label"] = review_status_label
@@ -245,13 +254,16 @@ def render_html_report(
         rpt.market_context,
         rpt.market_sentiment.score if rpt.market_sentiment else None,
     )
-    env.filters["post_earnings"] = lambda item: post_earnings_status(item, report.report_date)
+    env.filters["post_earnings"] = lambda item: post_earnings_status(item, report.report_date, report.generated_at)
     benchmarks = {}
     if report.market_context and report.market_context.benchmark_returns:
         benchmarks = report.market_context.benchmark_returns
     portfolio_settings = report.settings.portfolio if report.settings else None
-    env.filters["ticker_insights"] = lambda item: ticker_insights(item, report.report_date, benchmarks=benchmarks, portfolio=portfolio_settings)
-    env.filters["stock_health"] = lambda item: stock_health_diagnostic(item, report.report_date, benchmarks)
+    env.filters["ticker_insights"] = lambda item: ticker_insights(
+        item, report.report_date, benchmarks=benchmarks, portfolio=portfolio_settings,
+        price_guard=execution_price_integrity(report, item),
+    )
+    env.filters["stock_health"] = lambda item: stock_health_for_report(report, item, benchmarks)
     env.filters["right_side_score"] = lambda item: right_side_score(item, benchmarks)
     env.filters["execution_plan"] = lambda item: right_side_execution_plan(report, item)
     env.filters["price_structure_chart"] = price_structure_chart
@@ -308,11 +320,13 @@ def render_html_report(
     map_markets = sector_map_markets(report)
     return template.render(
         report=report,
+        action_deadlines=_action_deadlines(report),
         local_api_token=local_api_token,
         metric_labels=METRIC_LABELS,
         summary=build_summary(report),
         taiwan_market=taiwan_market_pulse_view(report),
         taiwan_margin=taiwan_margin_maintenance_view(report),
+        us_margin=us_margin_view(report),
         taiwan_chips=taiwan_chip_view(report),
         history=history_sections(report),
         research_payload=research_payload(report),
@@ -372,11 +386,28 @@ def render_html_report(
     )
 
 
+def _action_deadlines(report: DailyReport) -> dict[str, int]:
+    """Keep an open dashboard from presenting expired snapshots as plans."""
+    zone = ZoneInfo(getattr(report.settings, "report_timezone", "Asia/Taipei"))
+    midnight = datetime.combine(report.report_date+timedelta(days=1), datetime.min.time(), zone)
+    observed = report.generated_at
+    if observed.tzinfo is None:
+        observed = observed.replace(tzinfo=timezone.utc)
+    deadlines = {}
+    for market in {item.ticker.market for item in report.ticker_reports}:
+        close = next_session_close(market, observed)
+        limit = int(min(midnight, close or midnight).timestamp()*1000)
+        bucket = _market_bucket(market)
+        deadlines[bucket] = min(deadlines.get(bucket, limit), limit)
+    return deadlines
+
+
 def write_report(
     report: DailyReport,
     output_dir: str | Path,
     local_api_token: str = "",
 ) -> ReportPaths:
+    report = validated_report(report)
     from .publication import report_publication_lock
     with report_publication_lock(report_output_dir(output_dir, report.report_date), report.report_date):
         return _write_report_locked(report, output_dir, local_api_token)
@@ -384,6 +415,7 @@ def write_report(
 
 def _write_report_locked(report: DailyReport, output_dir: str | Path, local_api_token: str) -> ReportPaths:
     from .daily_journal import prepare_daily_journal, render_daily_artifacts
+    from .report_audit import audit_dashboard
 
     output_path = report_output_dir(output_dir, report.report_date)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -398,10 +430,11 @@ def _write_report_locked(report: DailyReport, output_dir: str | Path, local_api_
         ),
         brief_path: portfolio_brief(report),
     }
+    audit = audit_dashboard(report, rendered[html_path])
     daily = prepare_daily_journal(
         report, rendered[markdown_path],
         output_path / f"{report.report_date.isoformat()}-daily-review.json",
-        source_html=rendered[html_path], source_brief=rendered[brief_path],
+        source_html=rendered[html_path], source_brief=rendered[brief_path], report_audit=audit,
     )
     rendered.update(render_daily_artifacts(daily, output_path))
     _validate_rendered_report(report.report_date, rendered)
@@ -430,14 +463,14 @@ def _write_report_locked(report: DailyReport, output_dir: str | Path, local_api_
     return paths
 
 
-def validate_report_paths(paths: ReportPaths, report_date: date, *, require_daily: bool = True) -> None:
-    """Confirm report and Daily companion are complete and for one date."""
+def validate_report_paths(paths: ReportPaths, report_date: date, *, require_daily: bool = True) -> dict | None:
+    """Confirm report artifacts agree and return the checked Daily metadata."""
     from .publication import report_publication_lock
     with report_publication_lock(paths.html.parent, report_date, read_only=True):
-        _validate_report_paths_locked(paths, report_date, require_daily=require_daily)
+        return _validate_report_paths_locked(paths, report_date, require_daily=require_daily)
 
 
-def _validate_report_paths_locked(paths: ReportPaths, report_date: date, *, require_daily: bool) -> None:
+def _validate_report_paths_locked(paths: ReportPaths, report_date: date, *, require_daily: bool) -> dict | None:
     from .daily_journal import validate_daily_artifacts
     contents: dict[Path, str] = {}
     for path in (paths.markdown, paths.html, paths.brief):
@@ -448,8 +481,7 @@ def _validate_report_paths_locked(paths: ReportPaths, report_date: date, *, requ
         except (OSError, UnicodeError) as exc:
             raise RuntimeError(f"報表產物無法以 UTF-8 讀取：{path}") from exc
     _validate_rendered_report(report_date, contents)
-    if require_daily:
-        validate_daily_artifacts(paths.html.parent, report_date)
+    return validate_daily_artifacts(paths.html.parent, report_date) if require_daily else None
 
 
 def _validate_rendered_report(report_date: date, contents: dict[Path, str]) -> None:
@@ -590,7 +622,7 @@ def taiwan_margin_maintenance_view(report: DailyReport) -> dict[str, object]:
     elif ratio < 170:
         tone = "mixed"
         status = "中性區間"
-        action = "尚未顯示明顯追繳壓力，仍需搭配指數趨勢與量價。"
+        action = "估算位於參考區間中段，仍需搭配指數趨勢與量價；不能據此判斷個別帳戶是否追繳。"
     else:
         tone = "good"
         status = "安全墊較高"
@@ -602,7 +634,6 @@ def taiwan_margin_maintenance_view(report: DailyReport) -> dict[str, object]:
         if previous is not None and previous > 0
         else None
     )
-    reference_distance = ratio - 130.0
     source_name = (
         "證交所盤後資料"
         if overview.source == "TWSE MI_MARGN / MI_INDEX"
@@ -616,7 +647,7 @@ def taiwan_margin_maintenance_view(report: DailyReport) -> dict[str, object]:
         "status": status,
         "tone": tone,
         "detail": action,
-        "reference_label": f"相對 130% 帳戶參考線 {reference_distance:+.1f} 個百分點",
+        "reference_label": "上市市場彙總估算（不含上櫃）",
         "balance_label": (
             f"融資餘額 {overview.financing_balance_thousand_twd / 100_000:,.1f} 億元"
         ),
@@ -633,6 +664,48 @@ def taiwan_margin_maintenance_view(report: DailyReport) -> dict[str, object]:
         ),
         "disclaimer": "市場彙總估算，不等同個別信用帳戶的正式整戶維持率。",
     }
+
+
+def us_margin_view(report: DailyReport) -> dict[str, object]:
+    """Monthly FINRA balances indicate leverage changes, not maintenance safety."""
+    visible = any(item.ticker.market == "us" for item in report.ticker_reports)
+    result = {
+        "visible": visible, "available": False, "stale": False,
+        "status": "資料尚未取得", "tone": "missing", "debt_label": "—",
+        "source_label": "FINRA 官方月度統計", "source_url": FINRA_MARGIN_URL,
+        "detail": "來源恢復後自動更新；月度融資餘額不能換算成每日全市場融資維持率。",
+    }
+    if not visible or report.us_margin is None:
+        return result
+    rows = {row.month: row for row in report.us_margin.months if month_end(row.month) <= report.report_date}
+    if not rows:
+        return result
+    latest = rows[max(rows)]
+    def change(months):
+        serial = latest.month.year * 12 + latest.month.month - 1 - months
+        previous = rows.get(date(serial // 12, serial % 12 + 1, 1))
+        if previous is None or previous.debit_million_usd <= 0:
+            return None
+        return (latest.debit_million_usd / previous.debit_million_usd - 1) * 100
+    mom, three_month, yoy = change(1), change(3), change(12)
+    stale = (report.report_date - month_end(latest.month)).days > 75
+    status = "月資料偏舊" if stale else "融資增加中" if mom is not None and mom > 0 else "融資減少中" if mom is not None and mom < 0 else "融資持平" if mom == 0 else "比較期不足"
+    def money(value):
+        return "N/A" if value is None else f"{value / 1000:,.1f} 十億美元"
+    result.update({
+        "available": True, "stale": stale, "status": status,
+        "tone": "warning" if stale else "mixed", "month_label": latest.month.strftime("%Y-%m"),
+        "debt_label": f"{latest.debit_million_usd / 1_000_000:,.3f} 兆美元",
+        "mom_label": format_pct(mom), "three_month_label": format_pct(three_month), "yoy_label": format_pct(yoy),
+        "has_yoy": yoy is not None,
+        "margin_credit_label": money(latest.margin_credit_million_usd),
+        "cash_credit_label": money(latest.cash_credit_million_usd),
+        "source_label": f"{report.us_margin.source} · 資料月 {latest.month:%Y-%m}（月資料）",
+        "source_url": report.us_margin.source_url,
+        "retrieved_label": format_twn_datetime(report.us_margin.retrieved_at),
+        "detail": "觀察市場融資擴張／收縮；餘額增加不代表即將追繳，減少也可能是去槓桿。",
+    })
+    return result
 
 
 def taiwan_chip_view(report: DailyReport) -> dict[str, object]:
@@ -1906,15 +1979,25 @@ def days_until(value: object, anchor: date) -> str:
     return f"{delta}天後"
 
 
+def price_provenance(item: TickerReport) -> str:
+    if item.valuation is None:
+        return "價格資料尚未取得"
+    raw = item.valuation.metrics.get("price_history_as_of_date")
+    try:
+        when = date.fromisoformat(str(raw)[:10])
+        label = f"價格日 {when.isoformat()}"
+    except (ValueError, TypeError):
+        label = "價格日期未確認"
+    return f"{label} · {item.valuation.source}"
+
+
 def earnings_delta(item: TickerReport, anchor: date) -> int | None:
     if not item.earnings or not isinstance(item.earnings.earnings_date, date):
         return None
-    if item.earnings.earnings_date < anchor:
-        return (item.earnings.earnings_date - anchor).days
     return (report_earnings_date(item) - anchor).days
 
 
-def earnings_display(item: TickerReport, anchor: date) -> dict[str, str]:
+def earnings_display(item: TickerReport, anchor: date, as_of: datetime | None = None) -> dict[str, str]:
     """Show the source's actual market date instead of an ambiguous 'today'."""
     event = item.earnings
     if not item.ticker.has_earnings:
@@ -1934,7 +2017,7 @@ def earnings_display(item: TickerReport, anchor: date) -> dict[str, str]:
     label = f"{when:%m/%d} {zone_label}{session}"
     status = "已排程" if schedule_priority(event) >= 2 else "預估・未確認"
     detail = status
-    if when < anchor:
+    if schedule_has_passed(event, item.ticker.market, anchor, as_of):
         detail = "日期已過・結果待核實"
     elif item.ticker.market == "us" and event.time_of_day == "after_market":
         # A session is a window, not an exact release time. Do not invent one.
@@ -2557,6 +2640,7 @@ def right_side_score(item: TickerReport, benchmarks: dict[str, float] | None = N
 
     Returns None when there's no valuation snapshot (nothing to score).
     """
+    item = validated_ticker(item)
     if not item.valuation:
         return None
     metrics = item.valuation.metrics
@@ -2860,6 +2944,7 @@ def stock_health_diagnostic(
     missing fundamental dimension (for example an ETF or crypto asset) is
     excluded from the weighted average instead of being treated as a failure.
     """
+    item = validated_ticker(item)
     benchmarks = benchmarks or {}
     metrics = item.valuation.metrics if item.valuation else {}
     last = _as_float(metrics.get("last_close"))
@@ -3234,8 +3319,16 @@ def score_history_snapshot(
         ),
     }
 
+def stock_health_for_report(report: DailyReport, item: TickerReport, benchmarks: dict[str, float] | None = None) -> dict[str, object]:
+    health = stock_health_diagnostic(item, report.report_date, benchmarks)
+    if not execution_price_integrity(report, item)["passed"]:
+        health = {**health, "action": "資料未確認，暫停操作判斷", "status": "資料待確認", "tone": "mixed"}
+    return health
+
+
 def strategy_screener(report: DailyReport, limit_per_market: int = 8) -> dict[str, object]:
     """Rank the watchlist with transparent rules and existing free data."""
+    report = validated_report(report)
     definitions = [
         ("overall", "綜合排行", "依五維健診總分排序，缺少的維度會自動排除後重新加權。"),
         ("breakout", "突破動能", "尋找突破近期關鍵價位，且量價與風險條件仍可控的標的。"),
@@ -3252,6 +3345,7 @@ def strategy_screener(report: DailyReport, limit_per_market: int = 8) -> dict[st
 
     for item in report.ticker_reports:
         health = stock_health_diagnostic(item, report.report_date, benchmarks)
+        price_guard = execution_price_integrity(report, item)
         market = _market_bucket(item.ticker.market)
         dimension_map = health["dimension_map"]
         overall_score = health["score"]
@@ -3264,23 +3358,23 @@ def strategy_screener(report: DailyReport, limit_per_market: int = 8) -> dict[st
         strategy_scores: dict[str, int] = {}
         if overall_score is not None and int(health["coverage"]) >= 2:
             strategy_scores["overall"] = int(overall_score)
-        if "breakout" in health["matches"]:
+        if price_guard["passed"] and "breakout" in health["matches"]:
             strategy_scores["breakout"] = int(round(
                 int(dimension_map["trend"]["score"] or 0) * 0.45
                 + int(dimension_map["momentum"]["score"] or 0) * 0.25
                 + int(dimension_map["volume"]["score"] or 0) * 0.30
             ))
-        if "pullback" in health["matches"]:
+        if price_guard["passed"] and "pullback" in health["matches"]:
             strategy_scores["pullback"] = int(round(
                 int(dimension_map["trend"]["score"] or 0) * 0.55
                 + int(dimension_map["risk"]["score"] or 0) * 0.30
                 + int(dimension_map["momentum"]["score"] or 0) * 0.15
             ))
-        if "squeeze" in health["matches"]:
+        if price_guard["passed"] and "squeeze" in health["matches"]:
             strategy_scores["squeeze"] = min(100, int(dimension_map["trend"]["score"] or 50) + 15)
-        if "fundamental" in health["matches"]:
+        if price_guard["passed"] and "fundamental" in health["matches"]:
             strategy_scores["fundamental"] = int(dimension_map["fundamental"]["score"] or 0)
-        if "unusual" in health["matches"]:
+        if price_guard["passed"] and "unusual" in health["matches"]:
             strategy_scores["unusual"] = min(100, int(round(
                 40
                 + (abs(change) * 5 if change is not None else 0)
@@ -3291,6 +3385,11 @@ def strategy_screener(report: DailyReport, limit_per_market: int = 8) -> dict[st
         if "risk" in health["matches"]:
             risk_score = dimension_map["risk"]["score"]
             strategy_scores["risk"] = 100 - int(risk_score) if risk_score is not None else 80
+
+        if not price_guard["passed"]:
+            # Retain a diagnostic score, but exclude price-derived entry
+            # candidates until the most recent completed session is verified.
+            strategy_scores = {key: value for key, value in strategy_scores.items() if key in {"overall", "risk"}}
 
         for key, strategy_score in strategy_scores.items():
             reason = (
@@ -3311,7 +3410,7 @@ def strategy_screener(report: DailyReport, limit_per_market: int = 8) -> dict[st
                 "score": strategy_score,
                 "health": health,
                 "reason": reason or "依目前可用資料列入觀察",
-                "action": health["action"],
+                "action": health["action"] if price_guard["passed"] else "資料未確認，暫停操作判斷",
                 "anchor": f"ticker-{item.ticker.symbol.lower()}",
             }
             candidates[key].setdefault(market, []).append(row)
@@ -3850,6 +3949,7 @@ def right_side_check(
     state that still needs a trigger. Market, portfolio, event, and risk gates
     are evaluated once in ``right_side_execution_plan``.
     """
+    item = validated_ticker(item)
     if not item.valuation:
         return None
     metrics = item.valuation.metrics
@@ -4388,6 +4488,7 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
     last = _metric_float(item, "last_close")
     if last is None or last <= 0:
         return None
+    price_guard = execution_price_integrity(report, item)
 
     portfolio = report.settings.portfolio if report.settings else None
     benchmarks = report.market_context.benchmark_returns if report.market_context else {}
@@ -4459,7 +4560,7 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
     )
     max_units = (
         int(risk_available // per_unit_risk)
-        if structure_passed and risk_available is not None and per_unit_risk
+        if structure_passed and price_guard["passed"] and risk_available is not None and per_unit_risk
         else None
     )
     portfolio_required = structure_passed and risk_budget is not None
@@ -4625,6 +4726,7 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
     }
 
     gates = [
+        price_guard,
         structure_gate,
         market_gate,
         group_gate,
@@ -4639,6 +4741,7 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
         gate for gate in gates if gate["required"] and not gate["passed"]
     ]
     hard_blockers = {
+        "price_integrity",
         "quality",
         "event",
         "portfolio",
@@ -4646,7 +4749,10 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
         "risk",
         "chase",
     }
-    if structure_passed:
+    if not price_guard["passed"]:
+        status, tone = "blocked", "down"
+        status_label = "價格資料未確認"
+    elif structure_passed:
         if any(gate["key"] in hard_blockers for gate in failed_required):
             status, tone = "blocked", "down"
             status_label = "Setup ready, entry paused"
@@ -4670,7 +4776,7 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
         else:
             status_label = "Wait for entry setup"
 
-    has_planned_path = setup_key in {"breakout", "pullback", "contraction"}
+    has_planned_path = bool(price_guard["passed"] and setup_key in {"breakout", "pullback", "contraction"})
     has_price_plan = has_planned_path and trigger is not None
     display_invalidation = stop if has_planned_path else None
     display_risk_per_unit = per_unit_risk if has_planned_path else None
@@ -4705,7 +4811,10 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
             if len(watch_references) == 2:
                 break
 
-    if has_price_plan:
+    if not price_guard["passed"]:
+        waiting_title = "價格資料未確認，暫停操作判斷"
+        waiting_detail = str(price_guard["detail"])
+    elif has_price_plan:
         waiting_title = ""
         waiting_detail = ""
     elif checklist and checklist.get("tone") == "down":
@@ -4727,14 +4836,14 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
         "tone": tone,
         "setup_key": setup_key,
         "display_mode": (
-            "plan" if structure_passed else ("conditional" if has_price_plan else "waiting")
+            "plan" if structure_passed and price_guard["passed"] else ("conditional" if has_price_plan else "waiting")
         ),
         "has_price_plan": has_price_plan,
         "waiting_title": waiting_title,
         "waiting_detail": waiting_detail,
-        "watch_references": watch_references,
-        "entry_trigger": trigger,
-        "entry_reference": entry_reference,
+        "watch_references": watch_references if price_guard["passed"] else [],
+        "entry_trigger": trigger if price_guard["passed"] else None,
+        "entry_reference": entry_reference if price_guard["passed"] else None,
         "invalidation": display_invalidation,
         "risk_per_unit": display_risk_per_unit,
         "risk_pct": display_risk_pct,
@@ -4756,8 +4865,9 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
         "gates": gates,
         "failed_count": len(failed_required),
         "data_source": item.valuation.source,
-        "data_as_of": item.valuation.as_of_date,
+        "data_as_of": price_guard["price_date"],
         "data_retrieved_at": item.valuation.retrieved_at,
+        "data_verified": bool(price_guard["passed"]),
     }
 
 
@@ -5827,7 +5937,7 @@ def price_structure_chart(item: TickerReport, width: int = 640, height: int = 19
 def _trade_price(value: float) -> str:
     return f"{value:.4f}" if abs(value) < 10 else f"{value:.2f}"
 
-def post_earnings_status(item: TickerReport, anchor: date) -> dict[str, object] | None:
+def post_earnings_status(item: TickerReport, anchor: date, as_of: datetime | None = None) -> dict[str, object] | None:
     """If the ticker reported earnings within the last N days, return a small
     banner descriptor so the card can prompt the user to log a review.
 
@@ -5838,6 +5948,8 @@ def post_earnings_status(item: TickerReport, anchor: date) -> dict[str, object] 
     """
     if not item.earnings or not isinstance(item.earnings.earnings_date, date):
         return None
+    if not schedule_has_passed(item.earnings, item.ticker.market, anchor, as_of):
+        return None
     delta = (anchor - item.earnings.earnings_date).days
     if 0 < delta <= 7:
         return {"days_ago": delta, "earnings_date": item.earnings.earnings_date}
@@ -5847,7 +5959,7 @@ def post_earnings_status(item: TickerReport, anchor: date) -> dict[str, object] 
 def post_earnings_items(report: DailyReport, days: int = 7) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for item in report.ticker_reports:
-        status = post_earnings_status(item, report.report_date)
+        status = post_earnings_status(item, report.report_date, report.generated_at)
         if not status:
             continue
         reaction = daily_change_pct(item)
@@ -5889,6 +6001,8 @@ def pre_earnings_card(report: DailyReport, item: TickerReport) -> dict[str, obje
     before the print. Returns None outside the 0-7 day window.
     """
     anchor = report.report_date
+    if item.earnings and schedule_has_passed(item.earnings, item.ticker.market, anchor, report.generated_at):
+        return None
     delta = earnings_delta(item, anchor)
     if delta is None or not (0 <= delta <= 7):
         return None
@@ -6344,7 +6458,7 @@ def research_review_queue(report: DailyReport) -> list[dict[str, object]]:
         state = research_state_for(report, symbol)
         current = _current_history_point(report, symbol)
         review = post_earnings_review_for(report, symbol)
-        post_status = post_earnings_status(item, report.report_date)
+        post_status = post_earnings_status(item, report.report_date, report.generated_at)
         reasons: list[str] = []
         score = current.attention_score if current is not None else 0.0
 
@@ -6488,6 +6602,7 @@ def todays_focus(report: DailyReport) -> dict[str, list[dict[str, object]]]:
 
     for item in report.ticker_reports:
         symbol = item.ticker.symbol
+        price_guard = execution_price_integrity(report, item)
         state = research_state_for(report, symbol)
         current_point = _current_history_point(report, symbol)
         reasons: list[str] = []
@@ -6563,6 +6678,9 @@ def todays_focus(report: DailyReport) -> dict[str, list[dict[str, object]]]:
             reasons.append("post-earnings review due")
             score += 5
 
+        if not price_guard["passed"]:
+            reasons.insert(0, str(price_guard["detail"]))
+            score += 5
         if score > 0:
             review_candidates.append((score, item, reasons))
 
@@ -6578,6 +6696,8 @@ def todays_focus(report: DailyReport) -> dict[str, list[dict[str, object]]]:
             no_action_before_event.append((score + abs(pmove or 0), item, event_reasons))
             continue
 
+        if not price_guard["passed"]:
+            continue
         overextended = valuation_risk_label(item) in ("High", "Extreme")
         rsi = rsi_value(item)
         q = quality_of_move(item)
@@ -6628,6 +6748,7 @@ def capital_allocation_queue(report: DailyReport) -> dict[str, list[dict[str, ob
 
     for item in report.ticker_reports:
         symbol = item.ticker.symbol
+        price_guard = execution_price_integrity(report, item)
         state = research_state_for(report, symbol)
         score = right_side_score(item, benchmarks) or {}
         score_value = int(score.get("score", 0) or 0)
@@ -6667,7 +6788,10 @@ def capital_allocation_queue(report: DailyReport) -> dict[str, list[dict[str, ob
         eps_up = eps_revision is not None and eps_revision > 0.5
         eps_down = eps_revision is not None and eps_revision < -0.5
 
-        if thesis in {"weakening", "broken"} or eps_down:
+        if not price_guard["passed"]:
+            grade, action = "C", "資料未確認，暫停新增資金判斷"
+            reasons.insert(0, str(price_guard["detail"]))
+        elif thesis in {"weakening", "broken"} or eps_down:
             grade, action = "E", "Do not add / consider trim"
         elif delta is not None and 0 <= delta <= 1:
             grade, action = "C", "Review only before event"
@@ -6989,12 +7113,17 @@ def valuation_pe_display(
     item: TickerReport,
     anchor: date,
 ) -> dict[str, object]:
-    """Prefer FY1 P/E, but clearly fall back to official TTM P/E."""
+    """Keep next-fiscal-year, rolling-four-quarter, and TTM multiples distinct."""
+    item = validated_ticker(item)
     metrics = item.valuation.metrics if item.valuation else {}
     forward = _as_float(metrics.get("forward_pe"))
     trailing = _as_float(metrics.get("trailing_pe"))
-    if forward is not None:
-        key, value, basis = "forward_pe", forward, "FY1"
+    next_fy = _as_float(metrics.get("next_fy_eps"))
+    close = _as_float(metrics.get("last_close"))
+    if next_fy is not None and next_fy > 0 and close is not None and close > 0:
+        key, value, basis = "next_fy_eps", close/next_fy, "下一財年"
+    elif forward is not None:
+        key, value, basis = "forward_pe", forward, "NTM"
     elif trailing is not None:
         key, value, basis = "trailing_pe", trailing, "TTM"
     else:
@@ -7003,7 +7132,7 @@ def valuation_pe_display(
             "value": None,
             "basis": "",
             "stale": False,
-            "title": "沒有可靠的 FY1 或 TTM P/E",
+            "title": "沒有期間已確認的預估 P/E 或可靠 TTM P/E",
         }
     provenance = fundamental_metric_provenance(item, key, anchor)
     title = f"{basis} P/E {value:.2f}"
@@ -7019,20 +7148,22 @@ def valuation_pe_display(
 
 
 def eps_outlook(item: TickerReport, anchor: date | None = None) -> dict[str, object]:
-    """Compact, non-misleading TTM-to-FY1 EPS view for the valuation table."""
+    """Show actual and estimated EPS with their explicit, separate periods."""
+    item = validated_ticker(item)
     metrics = item.valuation.metrics if item.valuation else {}
     ttm_eps = _as_float(metrics.get("ttm_eps"))
     forward_eps = _as_float(metrics.get("forward_eps"))
     next_fy_eps = _as_float(metrics.get("next_fy_eps"))
     reported_growth = _as_float(metrics.get("eps_growth_pct"))
 
-    if ttm_eps is not None and next_fy_eps is not None:
-        value_label = f"{ttm_eps:.2f} → {next_fy_eps:.2f}"
-    elif next_fy_eps is not None:
-        value_label = f"FY1 {next_fy_eps:.2f}"
-    elif ttm_eps is not None:
-        value_label = f"TTM {ttm_eps:.2f}"
-    else:
+    parts = []
+    if ttm_eps is not None:
+        parts.append(f"TTM {ttm_eps:.2f}")
+    if next_fy_eps is not None:
+        parts.append(f"下一財年 {next_fy_eps:.2f}")
+    elif forward_eps is not None:
+        parts.append(f"NTM {forward_eps:.2f}")
+    if not parts:
         return {
             "value_label": "N/A",
             "signal_label": "",
@@ -7041,22 +7172,13 @@ def eps_outlook(item: TickerReport, anchor: date | None = None) -> dict[str, obj
             "title": "EPS 資料不足",
         }
 
-    growth = reported_growth
-    if growth is None and ttm_eps is not None and ttm_eps > 0 and next_fy_eps is not None:
-        growth = (next_fy_eps - ttm_eps) / ttm_eps * 100.0
-
-    if ttm_eps is not None and ttm_eps <= 0:
-        growth = None
-        if next_fy_eps is not None and next_fy_eps > 0:
-            signal_label, tone = "預估轉盈", "pos"
-        else:
-            signal_label, tone = "仍為虧損", "neg"
-    elif ttm_eps is not None and ttm_eps > 0 and next_fy_eps is not None and next_fy_eps <= 0:
-        growth = None
-        signal_label, tone = "預估轉虧", "neg"
-    elif growth is not None:
-        signal_label = f"預估 {format_pct(growth)}"
+    value_label = "／".join(parts)
+    growth = reported_growth if metric_period(metrics, "eps_growth_pct") == "NEXT_FY_VS_CURRENT_FY" else None
+    if growth is not None:
+        signal_label = f"下一財年較本年預估 {format_pct(growth)}"
         tone = eps_revision_class(growth)
+    elif ttm_eps is not None and ttm_eps <= 0:
+        signal_label, tone = "TTM 虧損", "neg"
     else:
         signal_label, tone = "", ""
 
@@ -7064,9 +7186,9 @@ def eps_outlook(item: TickerReport, anchor: date | None = None) -> dict[str, obj
     if ttm_eps is not None:
         title_parts.append(f"TTM EPS {ttm_eps:.2f}")
     if forward_eps is not None:
-        title_parts.append(f"Forward EPS {forward_eps:.2f}")
+        title_parts.append(f"未來四季（NTM）EPS {forward_eps:.2f}")
     if next_fy_eps is not None:
-        title_parts.append(f"FY1 EPS {next_fy_eps:.2f}")
+        title_parts.append(f"下一財年（+1y）EPS {next_fy_eps:.2f}")
     if signal_label:
         title_parts.append(signal_label)
     provenance = [
@@ -7361,6 +7483,7 @@ def analyst_consensus(item: TickerReport, anchor: date) -> dict[str, object]:
 
 
 def eps_power_summary(item: TickerReport) -> str:
+    item = validated_ticker(item)
     if not item.valuation:
         return ""
     metrics = item.valuation.metrics
@@ -8242,7 +8365,10 @@ def _sector_term_matches(text: str, term: str) -> bool:
 def _metric_float(item: TickerReport, key: str) -> float | None:
     if not item.valuation:
         return None
-    return _as_float(item.valuation.metrics.get(key))
+    metrics = item.valuation.metrics
+    if key in PERIOD_REQUIREMENTS or key in NASDAQ_REPORTED_PERIODS:
+        metrics = sanitize_period_metrics(metrics, item.valuation.source)
+    return _as_float(metrics.get(key))
 
 
 def _avg_metric(items: list[TickerReport], getter: object) -> float | None:
@@ -8367,9 +8493,9 @@ def trend_tone(signals: list[str]) -> str:
 
 
 def _as_float(value: object) -> float | None:
-    if not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if value != value:  # NaN
+    if not isfinite(value):
         return None
     return float(value)
 
@@ -9066,6 +9192,8 @@ def plan_triggers(report: DailyReport) -> list[dict[str, object]]:
     """
     triggers: list[dict[str, object]] = []
     for tr in report.ticker_reports:
+        if not execution_price_integrity(report, tr)["passed"]:
+            continue
         symbol = tr.ticker.symbol
         last = _as_float(tr.valuation.metrics.get("last_close")) if tr.valuation else None
         if last is None:
@@ -9215,7 +9343,8 @@ def morning_actions(report: DailyReport) -> list[dict[str, object]]:
         symbol = tr.ticker.symbol
         anchor = f"#ticker-{symbol.lower()}"
 
-        stop_alert = _stop_loss_alert(tr)
+        price_verified = bool(execution_price_integrity(report, tr)["passed"])
+        stop_alert = _stop_loss_alert(tr) if price_verified else None
         if stop_alert is not None:
             detail, tone, _ = stop_alert
             add(
@@ -9265,7 +9394,7 @@ def morning_actions(report: DailyReport) -> list[dict[str, object]]:
                 display_detail="加碼前先重新檢查原始假設與失效條件。",
             )
 
-        gap = premarket_change_pct(report, symbol)
+        gap = premarket_change_pct(report, symbol) if price_verified else None
         if gap is not None and abs(gap) >= 3.0:
             tone = "warn" if gap < 0 else "good"
             add(
@@ -9281,7 +9410,7 @@ def morning_actions(report: DailyReport) -> list[dict[str, object]]:
                 display_detail="先確認隔夜催化或風險，再決定是否追價。",
             )
 
-        framework = trading_framework_analysis(tr)
+        framework = trading_framework_analysis(tr) if price_verified else None
         if framework and int(framework["priority"]) >= 5:
             framework_tone = str(framework["tone"])
             wyckoff = framework["wyckoff"]
@@ -9524,8 +9653,9 @@ def _stretched_valuation_tickers(report: DailyReport) -> list[TickerReport]:
     return [tr for _, tr in stretched]
 
 
-def ticker_insights(item: TickerReport, anchor: date, *, benchmarks: dict[str, float] | None = None, portfolio: PortfolioSettings | None = None) -> dict[str, object]:
+def ticker_insights(item: TickerReport, anchor: date, *, benchmarks: dict[str, float] | None = None, portfolio: PortfolioSettings | None = None, price_guard: dict[str, object] | None = None) -> dict[str, object]:
     """Auto-derived signals for a ticker card. Pure data summarization, no sentiment."""
+    item = validated_ticker(item)
     setup: list[str] = []
     risk: list[str] = []
     quality: list[str] = []
@@ -9613,7 +9743,21 @@ def ticker_insights(item: TickerReport, anchor: date, *, benchmarks: dict[str, f
     score_info = right_side_score(item, benchmarks)
     technical = technical_playbook(item)
     right_side = right_side_check(item, benchmarks=benchmarks, portfolio=portfolio)
-    framework = trading_framework_analysis(item)
+    if price_guard is None:
+        cutoff = datetime.combine(anchor+timedelta(days=1), datetime.min.time(), ZoneInfo("Asia/Taipei"))-timedelta(microseconds=1)
+        price_guard = execution_price_integrity(DailyReport(anchor, cutoff, [item]), item)
+    if not price_guard["passed"]:
+        if score_info:
+            score_info = {**score_info, "structure_status": score_info.get("status"),
+                          "status": "資料未確認", "slug": "data-unverified", "tone": "mixed"}
+        if right_side:
+            right_side = {**right_side, "actionable": False, "status": "價格資料未確認",
+                          "tone": "mixed", "pathway_status": "價格資料未確認"}
+        if technical:
+            technical = {**technical, "status": "價格資料未確認", "tone": "mixed", "priority": 0}
+        risk.insert(0, str(price_guard["detail"]))
+        action = "資料未確認，暫停操作判斷"
+    framework = trading_framework_analysis(item) if price_guard["passed"] else None
     price_regime = price_regime_status(item)
 
     return {

@@ -40,69 +40,57 @@ fi
 BASE_MINUTES=$((10#$HOUR * 60 + 10#$MINUTE))
 RETRY_ONE_MINUTES=$(((BASE_MINUTES + 30) % 1440))
 RETRY_TWO_MINUTES=$(((BASE_MINUTES + 60) % 1440))
-RETRY_ONE_HOUR=$((RETRY_ONE_MINUTES / 60))
-RETRY_ONE_MINUTE=$((RETRY_ONE_MINUTES % 60))
-RETRY_TWO_HOUR=$((RETRY_TWO_MINUTES / 60))
-RETRY_TWO_MINUTE=$((RETRY_TWO_MINUTES % 60))
 
 mkdir -p "$LOG_DIR" "$AGENT_DIR"
 
-# Replace an existing registration before installing the new definition.  A
-# missing service is expected on the first install, so that result is ignored.
-/bin/launchctl bootout "$USER_DOMAIN" "$PLIST_PATH" 2>/dev/null || true
+TEMP_PLIST="$(mktemp "$AGENT_DIR/.$LABEL.XXXXXX")"
+trap 'rm -f -- "$TEMP_PLIST"' EXIT
 
-cat > "$PLIST_PATH" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>$LABEL</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$PYTHON_EXE</string>
-    <string>$RUNNER</string>
-  </array>
-  <key>WorkingDirectory</key>
-  <string>$PROJECT_ROOT</string>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>StartInterval</key>
-  <integer>1800</integer>
-  <key>StartCalendarInterval</key>
-  <array>
-    <dict>
-      <key>Hour</key>
-      <integer>$((10#$HOUR))</integer>
-      <key>Minute</key>
-      <integer>$((10#$MINUTE))</integer>
-    </dict>
-    <dict>
-      <key>Hour</key>
-      <integer>$RETRY_ONE_HOUR</integer>
-      <key>Minute</key>
-      <integer>$RETRY_ONE_MINUTE</integer>
-    </dict>
-    <dict>
-      <key>Hour</key>
-      <integer>$RETRY_TWO_HOUR</integer>
-      <key>Minute</key>
-      <integer>$RETRY_TWO_MINUTE</integer>
-    </dict>
-  </array>
-  <key>StandardOutPath</key>
-  <string>$LOG_DIR/launchd-daily.log</string>
-  <key>StandardErrorPath</key>
-  <string>$LOG_DIR/launchd-daily-error.log</string>
-</dict>
-</plist>
-PLIST
+"$PYTHON_EXE" - "$TEMP_PLIST" "$LABEL" "$PYTHON_EXE" "$RUNNER" "$PROJECT_ROOT" "$LOG_DIR" \
+  "$BASE_MINUTES" "$RETRY_ONE_MINUTES" "$RETRY_TWO_MINUTES" <<'PY'
+import plistlib
+import sys
+from pathlib import Path
 
-chmod 600 "$PLIST_PATH"
-/usr/bin/plutil -lint "$PLIST_PATH"
-/bin/launchctl bootstrap "$USER_DOMAIN" "$PLIST_PATH"
+target, label, python, runner, root, log_dir, *times = sys.argv[1:]
+# Calendar triggers are coalesced on wake. A StartInterval firing can be missed
+# during sleep even when the report still needs a refresh.
+triggers = [{"Minute": 0}, {"Minute": 30}]
+for minute_of_day in map(int, times):
+    hour, minute = divmod(minute_of_day, 60)
+    if minute not in (0, 30):
+        triggers.append({"Hour": hour, "Minute": minute})
+with Path(target).open("wb") as handle:
+    plistlib.dump({
+        "Label": label,
+        "ProgramArguments": [python, runner],
+        "WorkingDirectory": root,
+        "RunAtLoad": True,
+        "StartCalendarInterval": triggers,
+        "StandardOutPath": str(Path(log_dir) / "launchd-daily.log"),
+        "StandardErrorPath": str(Path(log_dir) / "launchd-daily-error.log"),
+    }, handle)
+PY
+/usr/bin/plutil -lint "$TEMP_PLIST"
 
-print "已安裝 $LABEL：登入／載入時先檢查，之後每 30 分鐘補檢；每天 $TIME_OF_DAY 執行，並於 30、60 分鐘後自動補跑。"
-print "成功報表會檢查完整 report 與 Daily 日記；完整資料失敗時會改用有日期的最近有效快取。"
+BACKUP=""
+if [[ -f "$PLIST_PATH" ]]; then
+  BACKUP="$(mktemp "$LOG_DIR/$LABEL.previous.XXXXXX")"
+  cp -p "$PLIST_PATH" "$BACKUP"
+fi
+if /bin/launchctl print "$USER_DOMAIN/$LABEL" >/dev/null 2>&1; then
+  /bin/launchctl bootout "$USER_DOMAIN/$LABEL"
+fi
+if ! mv -f "$TEMP_PLIST" "$PLIST_PATH" || ! /bin/launchctl bootstrap "$USER_DOMAIN" "$PLIST_PATH"; then
+  print -u2 "新排程載入失敗，嘗試恢復原設定。"
+  if [[ -n "$BACKUP" ]]; then
+    cp -p "$BACKUP" "$PLIST_PATH"
+    /bin/launchctl bootstrap "$USER_DOMAIN" "$PLIST_PATH"
+  fi
+  exit 1
+fi
+
+print "已安裝 $LABEL。登入時檢查，整點與半點定期檢查，休眠漏過的日曆事件於喚醒後補跑。"
+print "晨報時間 $TIME_OF_DAY。當日報表會重新核對最新交易日與資料完整性。"
 print "日誌：$LOG_DIR/launchd-daily.log"
 print "狀態：/bin/launchctl print $USER_DOMAIN/$LABEL"

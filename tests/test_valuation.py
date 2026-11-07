@@ -4,6 +4,7 @@ import pandas as pd
 import pytest
 
 from stock_daily_research.valuation import (
+    TECHNICAL_HISTORY_VERSION,
     coerce_date,
     compute_move_quality_metrics,
     compute_right_side_setup_metrics,
@@ -136,6 +137,13 @@ def test_fetch_nasdaq_us_fundamentals_normalizes_public_summary_and_eps(monkeypa
     import stock_daily_research.valuation as valuation_mod
     from stock_daily_research.models import TickerConfig
 
+    class RecordedObservation(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            observed = datetime(2026, 11, 6, 12, tzinfo=timezone.utc)
+            return observed.astimezone(tz) if tz else observed.replace(tzinfo=None)
+
+    monkeypatch.setattr(valuation_mod, "datetime", RecordedObservation)
     summary_payload = {
         "data": {
             "summaryData": {
@@ -149,14 +157,14 @@ def test_fetch_nasdaq_us_fundamentals_normalizes_public_summary_and_eps(monkeypa
     eps_payload = {
         "data": {
             "earningsPerShare": [
-                {"type": "PreviousQuarter", "earnings": "2.00", "consensus": "1.80"},
-                {"type": "PreviousQuarter", "earnings": "2.10", "consensus": "2.00"},
-                {"type": "PreviousQuarter", "earnings": "2.20", "consensus": "2.10"},
-                {"type": "PreviousQuarter", "earnings": "2.30", "consensus": "2.20"},
-                {"type": "UpcomingQuarter", "earnings": None, "consensus": "2.40"},
-                {"type": "UpcomingQuarter", "earnings": None, "consensus": "2.50"},
-                {"type": "UpcomingQuarter", "earnings": None, "consensus": "2.60"},
-                {"type": "UpcomingQuarter", "earnings": None, "consensus": "2.70"},
+                {"type": "PreviousQuarter", "period": "Dec 2025", "earnings": "2.00", "consensus": "1.80"},
+                {"type": "PreviousQuarter", "period": "Mar 2026", "earnings": "2.10", "consensus": "2.00"},
+                {"type": "PreviousQuarter", "period": "Jun 2026", "earnings": "2.20", "consensus": "2.10"},
+                {"type": "PreviousQuarter", "period": "Sep 2026", "earnings": "2.30", "consensus": "2.20"},
+                {"type": "UpcomingQuarter", "period": "Dec 2026", "earnings": None, "consensus": "2.40"},
+                {"type": "UpcomingQuarter", "period": "Mar 2027", "earnings": None, "consensus": "2.50"},
+                {"type": "UpcomingQuarter", "period": "Jun 2027", "earnings": None, "consensus": "2.60"},
+                {"type": "UpcomingQuarter", "period": "Sep 2027", "earnings": None, "consensus": "2.70"},
             ]
         }
     }
@@ -189,29 +197,38 @@ def test_fetch_nasdaq_us_fundamentals_normalizes_public_summary_and_eps(monkeypa
     assert snapshot.metrics["sector"] == "Technology"
     assert snapshot.metrics["ttm_eps"] == 8.6
     assert snapshot.metrics["forward_eps"] == 10.2
-    assert snapshot.metrics["next_fy_eps"] == 10.2
-    assert snapshot.metrics["latest_reported_eps"] == 2.0
-    assert snapshot.metrics["latest_eps_surprise_pct"] == 11.11
+    assert snapshot.metrics.get("next_fy_eps") is None
+    assert snapshot.metrics["metric_periods"]["forward_eps"] == "NTM"
+    assert snapshot.metrics["latest_reported_eps"] == 2.3
+    assert snapshot.metrics["latest_eps_surprise_pct"] == 4.55
 
 
-def test_nasdaq_eps_metrics_keeps_zero_and_negative_consensus_forecasts() -> None:
+def test_nasdaq_eps_metrics_keeps_zero_and_negative_consensus_forecasts(monkeypatch) -> None:
+    from stock_daily_research import valuation as valuation_mod
     from stock_daily_research.valuation import _nasdaq_eps_metrics
 
+    class RecordedObservation(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            observed = datetime(2026, 11, 6, 12, tzinfo=timezone.utc)
+            return observed.astimezone(tz) if tz else observed.replace(tzinfo=None)
+
+    monkeypatch.setattr(valuation_mod, "datetime", RecordedObservation)
     metrics = _nasdaq_eps_metrics(
         {
             "data": {
                 "earningsPerShare": [
-                    {"type": "UpcomingQuarter", "consensus": "-0.05"},
-                    {"type": "UpcomingQuarter", "consensus": "0.00"},
-                    {"type": "UpcomingQuarter", "consensus": "0.03"},
-                    {"type": "UpcomingQuarter", "consensus": "0.01"},
+                    {"type": "UpcomingQuarter", "period": "Dec 2026", "consensus": "-0.05"},
+                    {"type": "UpcomingQuarter", "period": "Mar 2027", "consensus": "0.00"},
+                    {"type": "UpcomingQuarter", "period": "Jun 2027", "consensus": "0.03"},
+                    {"type": "UpcomingQuarter", "period": "Sep 2027", "consensus": "0.01"},
                 ]
             }
         }
     )
 
     assert metrics["forward_eps"] == -0.01
-    assert metrics["next_fy_eps"] == -0.01
+    assert metrics.get("next_fy_eps") is None
 
 
 def test_fetch_nasdaq_earnings_date_normalizes_scheduled_event(monkeypatch) -> None:
@@ -353,7 +370,8 @@ def test_normalize_yfinance_metrics_maps_known_fields() -> None:
 
     assert metrics["market_cap"] == 1_500_000_000_000
     assert metrics["ttm_eps"] == 8.1
-    assert metrics["forward_eps"] == 9.4
+    assert metrics["forward_eps"] is None
+    assert metrics["forward_pe"] is None
     assert metrics["analyst_target_median"] == 220.0
     assert metrics["analyst_opinion_count"] == 56
     assert metrics["peg_ratio"] == 0.77
@@ -459,7 +477,7 @@ def test_fetch_technical_indicators_resets_after_price_regime_jump() -> None:
 
     metrics = fetch_technical_indicators(FakeTicker())
 
-    assert metrics["technical_history_version"] == 3
+    assert metrics["technical_history_version"] == TECHNICAL_HISTORY_VERSION
     assert metrics["price_regime_change_date"] == dates[30].date().isoformat()
     assert metrics["price_regime_change_pct"] < -90.0
     assert metrics["price_history_sessions"] == 8
@@ -495,7 +513,7 @@ def test_fetch_technical_indicators_uses_two_year_history_for_all_moving_average
 
     assert requested["period"] == "2y"
     assert requested["auto_adjust"] is True
-    assert metrics["technical_history_version"] == 3
+    assert metrics["technical_history_version"] == TECHNICAL_HISTORY_VERSION
     assert metrics["price_history_sessions"] == 260
     assert metrics["price_history_as_of_date"] == dates[-1].date().isoformat()
     for period in (5, 10, 20, 60, 120, 200, 240):
@@ -609,8 +627,8 @@ def test_fetch_yfinance_eps_metrics_extracts_estimates_and_revisions() -> None:
 
         def get_earnings_estimate(self):
             return pd.DataFrame(
-                [{"avg": 11.0, "growth": 0.22}],
-                index=pd.Index(["+1y"], name="period"),
+                [{"avg": 10.0}, {"avg": 11.0, "growth": 0.22}],
+                index=pd.Index(["0y", "+1y"], name="period"),
             )
 
         @property
@@ -618,9 +636,10 @@ def test_fetch_yfinance_eps_metrics_extracts_estimates_and_revisions() -> None:
             return pd.DataFrame(
                 [
                     {"avg": 22_000_000_000, "growth": 0.08},
+                    {"avg": 80_000_000_000},
                     {"avg": 100_000_000_000, "growth": 0.15},
                 ],
-                index=pd.Index(["+1q", "+1y"], name="period"),
+                index=pd.Index(["+1q", "0y", "+1y"], name="period"),
             )
 
         def get_earnings_history(self):
@@ -640,27 +659,28 @@ def test_fetch_yfinance_eps_metrics_extracts_estimates_and_revisions() -> None:
     metrics = fetch_yfinance_eps_metrics(FakeTicker(), {"ttm_eps": 9.0, "forward_eps": 10.0})
 
     assert metrics["next_fy_eps"] == 11.0
-    assert metrics["eps_growth_pct"] == 22.0
+    assert metrics["eps_growth_pct"] == 10.0
     assert metrics["fy1_eps_revision_30d"] == 10.0
     assert metrics["fy1_eps_revision_up_30d"] == 12
     assert metrics["fy1_eps_revision_down_30d"] == 3
     assert metrics["next_q_revenue"] == 22_000_000_000
     assert metrics["next_q_revenue_growth_pct"] == 8.0
     assert metrics["next_fy_revenue"] == 100_000_000_000
-    assert metrics["revenue_growth_pct"] == 15.0
+    assert metrics["revenue_growth_pct"] == 25.0
     assert metrics["latest_eps_surprise_pct"] == 12.0
     assert metrics["latest_revenue_surprise_pct"] == 1.82
 
 
-def test_fetch_yfinance_eps_metrics_falls_back_to_forward_eps_and_growth_calc() -> None:
+def test_fetch_yfinance_eps_metrics_does_not_turn_unverified_forward_eps_into_next_fy() -> None:
     class FakeTicker:
         def get_earnings_estimate(self):
             return None
 
     metrics = fetch_yfinance_eps_metrics(FakeTicker(), {"ttm_eps": 8.0, "forward_eps": 10.0})
 
-    assert metrics["next_fy_eps"] == 10.0
-    assert metrics["eps_growth_pct"] == 25.0
+    assert metrics["next_fy_eps"] is None
+    assert metrics["eps_growth_pct"] is None
+    assert metrics["metric_periods"] == {}
 
 
 def test_fetch_yfinance_valuation_skips_estimate_fetch_for_crypto(monkeypatch) -> None:
@@ -675,7 +695,8 @@ def test_fetch_yfinance_valuation_skips_estimate_fetch_for_crypto(monkeypatch) -
     monkeypatch.setattr(
         valuation_mod,
         "fetch_technical_indicators",
-        lambda _t: {"rsi_14": 55.0, "chart_close_60": [59000.0, 60000.0]},
+        lambda _t, **kw: {"last_close": 60000.0, "previous_close": 59000.0,
+                          "rsi_14": 55.0, "chart_close_60": [59000.0, 60000.0]},
     )
 
     def boom(*_args, **_kwargs):
@@ -704,7 +725,8 @@ def test_fetch_yfinance_valuation_skips_fundamentals_for_etf(monkeypatch) -> Non
     monkeypatch.setattr(
         valuation_mod,
         "fetch_technical_indicators",
-        lambda _ticker: {"chart_close_60": [51.8, 52.4], "rsi_14": 51.0},
+        lambda _ticker, **kw: {"last_close": 52.4, "previous_close": 51.8,
+                               "chart_close_60": [51.8, 52.4], "rsi_14": 51.0},
     )
 
     def boom(*_args, **_kwargs):

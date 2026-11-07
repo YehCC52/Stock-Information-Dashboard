@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from math import isfinite
 import socket
 import sys
 import time
@@ -35,8 +36,21 @@ from .news import GoogleNewsRssProvider
 from .notify import build_daily_summary, build_telegram_notifier
 from .premarket import fetch_overnight_premarket
 from .taiwan_market import MARKET_HISTORY_SESSIONS, TaiwanMarketDataProvider
-from .earnings import schedule_is_fresh
+from .earnings import knowledge_cutoff, schedule_is_fresh, schedule_has_passed, utc_timestamp
 from .taifex import TaifexInstitutionalProvider
+from .us_margin import FINRA_CACHE_HOURS, FinraMarginProvider
+from .kraken import KRAKEN_CRYPTO_PRICE_SOURCE, fetch_kraken_crypto_price_valuation
+from .period_contract import (
+    PERIOD_SCHEMA_VERSION, PERIOD_REQUIREMENTS, NASDAQ_REPORTED_PERIODS,
+    reported_quarter_is_current, sanitize_period_metrics,
+)
+from .report_audit import valid_rsi
+from .market_sessions import (
+    completed_market_sessions_between as _completed_market_sessions_between,
+    TAIWAN_MARKET_HOLIDAYS as _TAIWAN_MARKET_HOLIDAYS,
+    US_MARKET_HOLIDAYS as _US_MARKET_HOLIDAYS,
+    is_market_session, market_calendar_known,
+)
 from .report import (
     derive_portfolio_weights,
     holding_currencies,
@@ -54,8 +68,11 @@ from .storage import (
     load_latest_valuation_metrics,
     load_latest_provenanced_valuation_metrics,
     load_latest_valuation_snapshot,
+    valuation_field_origin,
     load_latest_earnings_schedule,
     save_earnings,
+    load_us_margin,
+    save_us_margin,
     load_post_earnings_reviews,
     load_report_dates,
     load_fresh_taiwan_futures_positions,
@@ -83,6 +100,7 @@ from .valuation import (
     empty_analyst_target_metrics,
     empty_estimate_metrics,
     empty_technical_indicators,
+    last_completed_daily_date,
     fetch_coinbase_crypto_price_valuation,
     fetch_nasdaq_earnings_date,
     EarningsCalendarUnavailable,
@@ -93,6 +111,7 @@ from .valuation import (
     fetch_yahoo_chart_price_valuation,
     normalize_yfinance_metrics,
     technical_indicators_from_history,
+    last_completed_daily_date,
 )
 from .x_signals import load_manual_x_signals
 
@@ -111,35 +130,13 @@ VALUATION_FALLBACK_MAX_AGE_SESSIONS = 4
 # the integrity gate usable when the calendar endpoint is itself unreachable.
 # TWSE: https://www.twse.com.tw/zh/trading/holiday.html
 # NYSE: https://www.nyse.com/trade/hours-calendars
-_TAIWAN_MARKET_HOLIDAYS = frozenset(
-    {
-        date(2026, 9, 25),
-        date(2026, 9, 28),
-        date(2026, 10, 9),
-        date(2026, 10, 26),
-        date(2026, 12, 25),
-    }
-)
-_US_MARKET_HOLIDAYS = frozenset(
-    {
-        date(2026, 1, 1),
-        date(2026, 1, 19),
-        date(2026, 2, 16),
-        date(2026, 4, 3),
-        date(2026, 5, 25),
-        date(2026, 6, 19),
-        date(2026, 7, 3),
-        date(2026, 9, 7),
-        date(2026, 11, 26),
-        date(2026, 12, 25),
-    }
-)
 TAIWAN_OFFICIAL_PRICE_SOURCE = "TWSE/TPEx 官方收盤資料（台股價格備援）"
 _PRICE_ONLY_FALLBACK_SOURCES = frozenset(
     {
         NASDAQ_US_PRICE_SOURCE,
         TAIWAN_OFFICIAL_PRICE_SOURCE,
         COINBASE_CRYPTO_PRICE_SOURCE,
+        KRAKEN_CRYPTO_PRICE_SOURCE,
         YAHOO_CHART_PRICE_SOURCE,
     }
 )
@@ -237,16 +234,6 @@ def _yahoo_finance_available() -> bool:
     are reachable. A single bounded health request prevents one connection or
     rate-limit failure from multiplying into dozens of slow ticker requests.
     """
-    dns_available = False
-    for host in _YAHOO_FINANCE_DNS_HOSTS:
-        try:
-            socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-            dns_available = True
-            break
-        except socket.gaierror:
-            continue
-    if not dns_available:
-        return False
     try:
         response = requests.get(
             _YAHOO_FINANCE_HEALTH_URL,
@@ -261,10 +248,6 @@ def _yahoo_finance_available() -> bool:
 
 def _nasdaq_finance_available() -> bool:
     """Check Nasdaq independently so a Yahoo outage cannot disable it."""
-    try:
-        socket.getaddrinfo(_NASDAQ_FINANCE_DNS_HOST, 443, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return False
     try:
         response = requests.get(
             _NASDAQ_FINANCE_HEALTH_URL,
@@ -360,12 +343,12 @@ def _report_integrity_findings(
         priced = [
             item for item in items
             if item.valuation is not None
-            and _metric_number(item.valuation.metrics.get("last_close")) is not None
+            and _has_usable_valuation(item.valuation.metrics)
         ]
         technical = [
             item for item in items
             if item.valuation is not None
-            and _metric_number(item.valuation.metrics.get("rsi_14")) is not None
+            and valid_rsi(item.valuation.metrics.get("rsi_14"))
         ]
         companies = [item for item in items if item.ticker.has_fundamentals]
         capitalized = [
@@ -459,36 +442,6 @@ def _report_integrity_findings(
     return warnings, blockers
 
 
-def _completed_market_sessions_between(
-    price_date: date,
-    report_date: date,
-    *,
-    market: str,
-) -> int:
-    """Count completed expected sessions after a close and before a report.
-
-    Daily reports run in the morning, so the report date's own session has not
-    completed yet. US and Taiwan use weekdays minus verified exchange holidays;
-    crypto trades daily.
-    """
-    if price_date >= report_date:
-        return 0
-    cursor = price_date + timedelta(days=1)
-    sessions = 0
-    holidays = (
-        _TAIWAN_MARKET_HOLIDAYS
-        if market in {"twse", "tpex"}
-        else _US_MARKET_HOLIDAYS
-        if market == "us"
-        else frozenset()
-    )
-    while cursor < report_date:
-        if market == "crypto" or (cursor.weekday() < 5 and cursor not in holidays):
-            sessions += 1
-        cursor += timedelta(days=1)
-    return sessions
-
-
 def _right_side_history_status(
     check: dict[str, object],
     execution: dict[str, object] | None,
@@ -522,6 +475,7 @@ def run_daily(
     history_days: int = 30,
     offline: bool = False,
     strict_integrity: bool = False,
+    fetch_us_margin: bool = True,
 ) -> DailyReport:
     load_dotenv()
     config = load_config(config_path)
@@ -569,6 +523,7 @@ def run_daily(
     taiwan_futures_positions = []
     taiwan_market_pulse = []
     taiwan_market_stocks = []
+    taiwan_quote_history: list[TaiwanMarketStockSnapshot] = []
     taiwan_official_valuations: dict[str, ValuationSnapshot] = {}
     yahoo_finance_available = (
         fetch_valuation and not offline and _yahoo_finance_available()
@@ -625,6 +580,18 @@ def run_daily(
         tickers = _apply_position_overrides(config.tickers, research_states)
         post_earnings_reviews = load_post_earnings_reviews(conn, ticker_symbols)
         trade_journal = load_trade_journal_entries(conn, ticker_symbols)
+        us_margin = None
+        if fetch_us_margin and any(ticker.market == "us" for ticker in tickers):
+            known_at = generated_at if is_current_report else news_as_of
+            us_margin = load_us_margin(conn, report_date=actual_report_date, known_at=known_at)
+            age_hours = ((generated_at - us_margin.retrieved_at).total_seconds() / 3600) if us_margin else float("inf")
+            if fetch_valuation and is_current_report and not offline and age_hours >= FINRA_CACHE_HOURS:
+                try:
+                    us_margin = FinraMarginProvider().fetch(actual_report_date)
+                    save_us_margin(conn, us_margin)
+                except Exception:
+                    logger.warning("FINRA market leverage fetch failed", exc_info=True)
+                    global_warnings.append("FINRA 美股槓桿統計暫時無法更新；保留原資料月份與擷取時間，稍後重試。")
         if len(holding_currencies(tickers)) > 1:
             global_warnings.append("Mixed-currency holdings detected; combined unrealized P/L is intentionally hidden.")
 
@@ -649,11 +616,19 @@ def run_daily(
                 )
                 if (
                     cached is not None
-                    and cached.source not in _PRICE_ONLY_FALLBACK_SOURCES
+                    and _has_usable_valuation(cached.metrics)
+                    and (offline or valid_rsi(cached.metrics.get("rsi_14")))
+                    and (cached.source not in _PRICE_ONLY_FALLBACK_SOURCES or not tc.has_fundamentals)
                     and cached.metrics.get("technical_history_version") == TECHNICAL_HISTORY_VERSION
                     and "analyst_target_median" in cached.metrics
                     and isinstance(cached.metrics.get("chart_close_60"), list)
                     and len(cached.metrics["chart_close_60"]) >= 2
+                    and _valuation_price_date(cached) <= last_completed_daily_date(tc.market, generated_at)
+                    and _completed_market_sessions_between(
+                        _valuation_price_date(cached),
+                        last_completed_daily_date(tc.market, generated_at)+timedelta(days=1),
+                        market=tc.market,
+                    ) == 0
                 ):
                     prefetched_valuations[tc.symbol] = cached
 
@@ -680,10 +655,11 @@ def run_daily(
             fetch_valuation=yahoo_finance_available and is_current_report,
             fetch_nasdaq_price_fallback=nasdaq_finance_available,
             fetch_coinbase_crypto_price_fallback=fetch_valuation and not offline,
-            # A Yahoo health failure already covers the chart endpoint; do
-            # not retry it once per Taiwan ticker before using the official
-            # TWSE/TPEx fallback below.
+            # Prefer official TWSE/TPEx data during a Taiwan Yahoo outage.
             fetch_yahoo_chart_price_fallback=yahoo_finance_available,
+            # A metadata health failure does not establish a US daily-chart
+            # outage. Retry this independent endpoint when Nasdaq is dated.
+            fetch_us_chart_price_fallback=fetch_valuation and not offline,
             fetch_nasdaq_fundamental_fallback=allow_live_nasdaq_current_data,
             fetch_earnings_calendar=allow_live_yahoo_current_data,
             fetch_nasdaq_earnings_calendar=allow_live_nasdaq_current_data,
@@ -770,6 +746,9 @@ def run_daily(
                 taiwan_futures_positions = fresh_taiwan_futures
                 taiwan_market_pulse = fresh_taiwan_market_pulse
                 taiwan_market_stocks = fresh_taiwan_market_stocks
+                needs_etf_history = fetch_valuation and _needs_taiwan_etf_quote_history(
+                    conn, ticker_reports, actual_report_date, generated_at,
+                )
 
                 try:
                     taiwan_result = TaiwanMarketDataProvider(
@@ -778,15 +757,17 @@ def run_daily(
                         include_institutional_market=(
                             len({item.market for item in fresh_taiwan_institutional}) < 2
                         ),
-                        include_market_pulse=not (
+                        include_market_pulse=needs_etf_history or not (
                             fresh_taiwan_market_pulse
                             and fresh_taiwan_market_stocks
                             and expected_taiwan_markets <= {
                                 item.market for item in fresh_taiwan_market_pulse
                             }
                         ),
+                        include_quote_history=needs_etf_history,
                     ).fetch(tickers, actual_report_date)
                     global_warnings.extend(taiwan_result.warnings)
+                    taiwan_quote_history = getattr(taiwan_result, "quote_history", [])
                     taiwan_official_valuations = taiwan_result.valuations
                     taiwan_market_overview = (
                         taiwan_result.overview or fresh_taiwan_overview
@@ -934,10 +915,17 @@ def run_daily(
                         session_limit=5,
                     )
 
-        if fetch_valuation and taiwan_market_stocks:
+        if fetch_valuation and (taiwan_market_stocks or taiwan_quote_history):
+            # A fresh current close must not discard previously verified daily
+            # closes. Per-security chart history also retains ETF/TPEx quotes
+            # without adding a partial universe to market breadth rankings.
+            official_history = load_latest_taiwan_market_stocks(
+                conn, before_or_on=actual_report_date, session_limit=60,
+            )
+            cached_quotes = _cached_taiwan_quote_history(conn, ticker_reports, actual_report_date)
             ticker_reports = _apply_taiwan_official_price_fallbacks(
                 ticker_reports,
-                taiwan_market_stocks,
+                [*official_history, *cached_quotes, *taiwan_market_stocks, *taiwan_quote_history],
                 actual_report_date,
             )
         if fetch_valuation and taiwan_official_valuations:
@@ -960,14 +948,41 @@ def run_daily(
             global_warnings.extend(macro_result.warnings)
 
         if fetch_valuation:
-            ticker_reports = _apply_valuation_fallbacks(conn, ticker_reports, actual_report_date)
-            ticker_reports = _apply_fundamental_fallbacks(conn, ticker_reports, actual_report_date)
+            ticker_reports = _apply_valuation_fallbacks(
+                conn, ticker_reports, actual_report_date,
+                known_at=datetime.now(zone) if is_current_report else None,
+            )
+            ticker_reports = [_validated_taiwan_official_technicals(item) for item in ticker_reports]
+            ticker_reports = _apply_fundamental_fallbacks(
+                conn, ticker_reports, actual_report_date,
+                known_at=min(datetime.now(zone), knowledge_cutoff(actual_report_date, config.settings.report_timezone)
+                             - timedelta(microseconds=1)),
+            )
+            ticker_reports = _apply_period_contracts(ticker_reports)
             ticker_reports = _apply_estimate_revision_history(conn, ticker_reports, actual_report_date)
+            ticker_reports = _apply_period_contracts(ticker_reports)
             ticker_reports = _apply_earnings_fallbacks(
                 conn, ticker_reports, actual_report_date,
-                known_at=generated_at if is_current_report else None,
+                known_at=datetime.now(zone) if is_current_report else None,
                 timezone_name=config.settings.report_timezone,
             )
+            if is_current_report:
+                price_checked_at = datetime.now(zone)
+                generated_at = price_checked_at
+                pending_markets = set()
+                for item in ticker_reports:
+                    if item.valuation is None or not _has_usable_valuation(item.valuation.metrics):
+                        continue
+                    cutoff = last_completed_daily_date(item.ticker.market, price_checked_at)
+                    if _completed_market_sessions_between(
+                        _valuation_price_date(item.valuation), cutoff+timedelta(days=1), market=item.ticker.market,
+                    ) > 0:
+                        pending_markets.add("台股" if item.ticker.market in {"twse", "tpex"} else item.ticker.market)
+                if pending_markets:
+                    global_warnings.append(
+                        "最新完整交易日行情尚未取得（" + "、".join(sorted(pending_markets))
+                        + "）；沿用標明原價格日期的有效資料，後續排程將重試。"
+                    )
             integrity_warnings, integrity_blockers = _report_integrity_findings(
                 ticker_reports,
                 actual_report_date,
@@ -991,6 +1006,7 @@ def run_daily(
             market_context=market_context,
             premarket=premarket,
             taiwan_market_overview=taiwan_market_overview,
+            us_margin=us_margin,
             taiwan_institutional_market=taiwan_institutional_market,
             taiwan_futures_positions=taiwan_futures_positions,
             taiwan_market_pulse=taiwan_market_pulse,
@@ -999,6 +1015,25 @@ def run_daily(
             post_earnings_reviews=post_earnings_reviews,
             trade_journal=trade_journal,
             settings=config.settings,
+        )
+        # A historical view filters observations by its old cutoff. Saving
+        # that projection over the price day's cache could erase later-known
+        # fundamentals from that same source/date key.
+        persisted_report = preliminary_report if is_current_report else replace(
+            preliminary_report, ticker_reports=[replace(item, valuation=None) for item in ticker_reports],
+        )
+        save_report(conn, persisted_report)
+        # save_report has acquired SQLite's writer transaction and seeded only
+        # absent rows. Re-read edits committed during provider fetches so the
+        # published report and its risk calculations use the same saved state.
+        research_states = load_ticker_research_states(conn, ticker_symbols)
+        post_earnings_reviews = load_post_earnings_reviews(conn, ticker_symbols)
+        trade_journal = load_trade_journal_entries(conn, ticker_symbols)
+        latest_tickers = {ticker.symbol: ticker for ticker in _apply_position_overrides(config.tickers, research_states)}
+        ticker_reports = [replace(item, ticker=latest_tickers[item.ticker.symbol]) for item in ticker_reports]
+        preliminary_report = replace(
+            preliminary_report, ticker_reports=ticker_reports, research_states=research_states,
+            post_earnings_reviews=post_earnings_reviews, trade_journal=trade_journal,
         )
         benchmarks = market_context.benchmark_returns if market_context else {}
         right_side_signals: dict[str, dict[str, object]] = {}
@@ -1026,7 +1061,6 @@ def run_daily(
                     "risk_pct": execution.get("risk_pct"),
                 })
             right_side_signals[item.ticker.symbol] = signal
-        save_report(conn, preliminary_report)
         save_report_run(
             conn,
             preliminary_report,
@@ -1066,6 +1100,7 @@ def run_daily(
         market_context=market_context,
         premarket=premarket,
         taiwan_market_overview=taiwan_market_overview,
+        us_margin=us_margin,
         taiwan_institutional_market=taiwan_institutional_market,
         taiwan_futures_positions=taiwan_futures_positions,
         taiwan_market_pulse=taiwan_market_pulse,
@@ -1086,15 +1121,11 @@ def _apply_plan_defaults(
     research_states: dict[str, TickerResearchState],
     tickers: list[TickerConfig],
 ) -> dict[str, TickerResearchState]:
-    """Fill research fields from YAML defaults; a non-empty DB value always wins.
-
-    YAML `research:` and `plan:` are the baseline review state/playbook; the DB
-    row (edited in the UI and round-tripped via export/import) overrides it
-    field-by-field. An empty DB field falls back to YAML so a freshly-seeded
-    ticker shows its thesis and plan.
-    """
+    """Seed new tickers from YAML; an existing DB row owns even empty fields."""
     merged = dict(research_states)
     for ticker in tickers:
+        if ticker.symbol in research_states:
+            continue
         plan = ticker.plan
         research = ticker.research
         if plan.is_empty and research.is_empty:
@@ -1168,6 +1199,7 @@ def _fetch_all_tickers(
     fetch_nasdaq_price_fallback: bool = False,
     fetch_coinbase_crypto_price_fallback: bool = False,
     fetch_yahoo_chart_price_fallback: bool = False,
+    fetch_us_chart_price_fallback: bool = False,
     fetch_nasdaq_fundamental_fallback: bool = False,
     fetch_earnings_calendar: bool = False,
     fetch_nasdaq_earnings_calendar: bool | None = None,
@@ -1193,6 +1225,7 @@ def _fetch_all_tickers(
             fetch_nasdaq_price_fallback=fetch_nasdaq_price_fallback,
             fetch_coinbase_crypto_price_fallback=fetch_coinbase_crypto_price_fallback,
             fetch_yahoo_chart_price_fallback=fetch_yahoo_chart_price_fallback,
+            fetch_us_chart_price_fallback=fetch_us_chart_price_fallback,
             fetch_nasdaq_fundamental_fallback=fetch_nasdaq_fundamental_fallback,
             fetch_earnings_calendar=fetch_earnings_calendar,
             fetch_nasdaq_earnings_calendar=fetch_nasdaq_earnings_calendar,
@@ -1240,6 +1273,7 @@ def _retry_missing_us_fundamentals(
     makes a temporary partial response degrade to a dated cache only after a
     measured retry, without delaying ETFs, Taiwan, or crypto rows.
     """
+    ticker_reports = _apply_period_contracts(ticker_reports)
     pending = [
         (index, item)
         for index, item in enumerate(ticker_reports)
@@ -1260,11 +1294,18 @@ def _retry_missing_us_fundamentals(
             values = {
                 key: (value, snapshot.as_of_date, snapshot.source)
                 for key, value in snapshot.metrics.items()
-                if value is not None
+                if value is not None and key in _FUNDAMENTAL_METRIC_KEYS
             }
-            merged, filled = _merge_dated_fundamental_values(item.valuation, values)
+            merged, filled = _merge_dated_fundamental_values(
+                item.valuation, values,
+                metric_periods=snapshot.metrics.get("metric_periods") if snapshot.metrics.get("period_schema_version") == PERIOD_SCHEMA_VERSION else None,
+                reported_eps_periods=snapshot.metrics.get("reported_eps_periods"),
+                reported_eps_period=snapshot.metrics.get("reported_eps_period"),
+                period_warnings=snapshot.metrics.get("period_warnings"),
+                observed_at=snapshot.retrieved_at,
+            )
             if not filled:
-                return index, item
+                return index, replace(item, valuation=merged)
             return index, replace(
                 item,
                 valuation=merged,
@@ -1295,6 +1336,8 @@ def _apply_valuation_fallbacks(
     conn: sqlite3.Connection,
     ticker_reports: list[TickerReport],
     report_date: date,
+    *,
+    known_at: datetime | None = None,
 ) -> list[TickerReport]:
     result: list[TickerReport] = []
     for item in ticker_reports:
@@ -1307,8 +1350,17 @@ def _apply_valuation_fallbacks(
             item.ticker.symbol,
             before_or_on=report_date,
         )
+        # Older versions could persist a still-open daily bar as a close.
+        while fallback is not None and (
+            not _has_usable_valuation(fallback.metrics)
+            or (known_at is not None and _valuation_price_date(fallback) > last_completed_daily_date(item.ticker.market, known_at))
+        ):
+            fallback = load_latest_valuation_snapshot(
+                conn, item.ticker.symbol,
+                before_or_on=min(report_date, fallback.as_of_date-timedelta(days=1)),
+            )
         if not fallback:
-            result.append(item)
+            result.append(replace(item, valuation=None))
             continue
 
         fallback_price_date = _valuation_price_date(fallback)
@@ -1337,6 +1389,127 @@ def _apply_valuation_fallbacks(
     return result
 
 
+def _needs_taiwan_etf_quote_history(
+    conn: sqlite3.Connection,
+    ticker_reports: list[TickerReport],
+    report_date: date,
+    generated_at: datetime,
+) -> bool:
+    """Repair ETF/TPEx history independently of the company-market cache."""
+    cutoff = min(report_date, last_completed_daily_date("twse", generated_at))
+
+    def usable(snapshot: ValuationSnapshot | None) -> bool:
+        if snapshot is None or not _has_usable_valuation(snapshot.metrics):
+            return False
+        if (_metric_number(snapshot.metrics.get("rsi_14")) is None
+                or snapshot.metrics.get("technical_history_version") != TECHNICAL_HISTORY_VERSION):
+            return False
+        dates = snapshot.metrics.get("chart_dates_60")
+        if not isinstance(dates, list) or len(dates) < 15:
+            return False
+        try:
+            parsed = [date.fromisoformat(str(value)) for value in dates]
+        except ValueError:
+            return False
+        if len(_contiguous_taiwan_dates(parsed, "twse")) < 15:
+            return False
+        try:
+            price_date = date.fromisoformat(str(snapshot.metrics.get("price_history_as_of_date") or snapshot.as_of_date)[:10])
+        except ValueError:
+            return False
+        # Include the cutoff session itself; the shared counter excludes its
+        # upper bound because normal reports run before that day's close.
+        return price_date <= cutoff and _completed_market_sessions_between(
+            price_date, cutoff + timedelta(days=1), market="twse",
+        ) == 0
+
+    for item in ticker_reports:
+        if not (item.ticker.market == "tpex" or (item.ticker.market == "twse" and not item.ticker.has_fundamentals)):
+            continue
+        if usable(item.valuation):
+            continue
+        cached = load_latest_valuation_snapshot(conn, item.ticker.symbol, before_or_on=cutoff)
+        if not usable(cached):
+            return True
+    return False
+
+
+def _contiguous_taiwan_dates(dates: list[date], market: str) -> list[date]:
+    """Return the latest uninterrupted exchange-session suffix, never fill gaps."""
+    valid = sorted({day for day in dates if market_calendar_known(market, day.year) and is_market_session(day, market)})
+    if not valid:
+        return []
+    output = [valid[-1]]
+    for older in reversed(valid[:-1]):
+        expected = output[-1] - timedelta(days=1)
+        while market_calendar_known(market, expected.year) and not is_market_session(expected, market):
+            expected -= timedelta(days=1)
+        if older != expected:
+            break
+        output.append(older)
+    return list(reversed(output))
+
+
+def _cached_taiwan_quote_history(
+    conn: sqlite3.Connection, ticker_reports: list[TickerReport], report_date: date,
+) -> list[TaiwanMarketStockSnapshot]:
+    output = []
+    for item in ticker_reports:
+        if item.ticker.market not in {"twse", "tpex"}:
+            continue
+        snapshot = load_latest_valuation_snapshot(conn, item.ticker.symbol, before_or_on=report_date)
+        if snapshot is None or snapshot.source != TAIWAN_OFFICIAL_PRICE_SOURCE:
+            continue
+        metrics = snapshot.metrics
+        dates, closes, volumes = (metrics.get(key) for key in ("chart_dates_60", "chart_close_60", "chart_volume_60"))
+        if (metrics.get("technical_history_version") != TECHNICAL_HISTORY_VERSION
+                or not all(isinstance(values, list) for values in (dates, closes, volumes))
+                or len(dates) != len(closes) or len(dates) != len(volumes)):
+            continue
+        for text, raw_close, raw_volume in zip(dates, closes, volumes):
+            try:
+                day = date.fromisoformat(str(text))
+            except ValueError:
+                continue
+            close, volume = _metric_number(raw_close), _metric_number(raw_volume)
+            if day > report_date or close is None or close <= 0 or volume is None or volume < 0:
+                continue
+            output.append(TaiwanMarketStockSnapshot(
+                as_of_date=day, market=item.ticker.market, symbol=item.ticker.symbol,
+                company_name=item.ticker.company_name, industry_code="", industry_name="未分類",
+                close=close, change_pct=0.0, trading_shares=volume, turnover_twd=close * volume,
+                foreign_net_shares=None, investment_trust_net_shares=None, dealer_net_shares=None,
+                institutional_net_shares=None, source=snapshot.source, retrieved_at=snapshot.retrieved_at,
+            ))
+    return output
+
+
+def _validated_taiwan_official_technicals(item: TickerReport) -> TickerReport:
+    """Legacy official snapshots may contain technicals from sparse sessions."""
+    snapshot = item.valuation
+    if snapshot is None or snapshot.source != TAIWAN_OFFICIAL_PRICE_SOURCE:
+        return item
+    metrics = snapshot.metrics
+    raw_dates = metrics.get("chart_dates_60")
+    technical_empty = empty_technical_indicators()
+    if not raw_dates and not any(value is None and metrics.get(key) is not None
+                                 for key, value in technical_empty.items() if key != "price_history_as_of_date"):
+        return item
+    try:
+        dates = [date.fromisoformat(str(value)) for value in raw_dates] if isinstance(raw_dates, list) else []
+    except ValueError:
+        dates = []
+    if (dates and dates == _contiguous_taiwan_dates(dates, item.ticker.market)
+            and dates[-1].isoformat() == metrics.get("price_history_as_of_date")
+            and (metrics.get("rsi_14") is None or len(dates) >= 15)):
+        return item
+    # Preserve verified close and its original date; suppress metrics that
+    # depended on the invalid window, including chart arrays.
+    technical_empty.pop("price_history_as_of_date")
+    return replace(item, valuation=replace(snapshot, metrics={**metrics, **technical_empty}),
+                   warnings=[*item.warnings, "台股官方歷史日線不連續；技術指標暫不顯示。"])
+
+
 def _apply_taiwan_official_price_fallbacks(
     ticker_reports: list[TickerReport],
     market_stocks: list[TaiwanMarketStockSnapshot],
@@ -1356,6 +1529,9 @@ def _apply_taiwan_official_price_fallbacks(
     history_by_key: defaultdict[tuple[str, str], list[TaiwanMarketStockSnapshot]] = defaultdict(list)
     for stock in market_stocks:
         if stock.market not in {"twse", "tpex"} or stock.as_of_date > report_date:
+            continue
+        if (market_calendar_known(stock.market, stock.as_of_date.year)
+                and not is_market_session(stock.as_of_date, stock.market)):
             continue
         key = (stock.market, stock.symbol)
         history_by_key[key].append(stock)
@@ -1416,6 +1592,8 @@ def _apply_taiwan_official_price_fallbacks(
             }.values(),
             key=lambda snapshot: snapshot.as_of_date,
         )
+        contiguous = set(_contiguous_taiwan_dates([row.as_of_date for row in history], item.ticker.market))
+        history = [row for row in history if row.as_of_date in contiguous]
         if len(history) >= 2:
             # Official TWSE/TPEx rows are close/volume data rather than full
             # OHLC bars.  Keep the frame close/volume-only so RSI, moving
@@ -1521,10 +1699,31 @@ def _apply_taiwan_official_valuations(
     return result
 
 
+def _apply_period_contracts(ticker_reports: list[TickerReport]) -> list[TickerReport]:
+    result = []
+    for item in ticker_reports:
+        if item.valuation is None:
+            result.append(item)
+            continue
+        metrics = sanitize_period_metrics(item.valuation.metrics, item.valuation.source, observed_on=item.valuation.as_of_date)
+        warnings = list(item.warnings)
+        period_warnings = metrics.get("period_warnings")
+        if isinstance(period_warnings, list):
+            warnings.extend(warning for warning in period_warnings if isinstance(warning, str) and warning not in warnings)
+        if metrics.get("unverified_period_fields"):
+            warning = "部分 EPS／營收預估缺少可靠期間；已排除相關預估值與衍生成長判斷。"
+            if warning not in warnings:
+                warnings.append(warning)
+        result.append(replace(item, valuation=replace(item.valuation, metrics=metrics), warnings=warnings))
+    return result
+
+
 def _apply_fundamental_fallbacks(
     conn: sqlite3.Connection,
     ticker_reports: list[TickerReport],
     report_date: date,
+    *,
+    known_at: datetime | None = None,
 ) -> list[TickerReport]:
     """Restore dated missing fundamentals beside a usable current price.
 
@@ -1547,6 +1746,58 @@ def _apply_fundamental_fallbacks(
             continue
 
         metrics = dict(valuation.metrics)
+        # An archived price can be reconstructed later, but its then-unknown
+        # fundamentals must be refilled only from observations known at cutoff.
+        if known_at is not None and utc_timestamp(valuation.retrieved_at) > utc_timestamp(known_at):
+            for key in _FUNDAMENTAL_METRIC_KEYS:
+                if key in metrics:
+                    metrics[key] = None
+            for key in ("period_warnings", "reported_eps_period", "reported_eps_periods",
+                        "reported_eps_observed_on", "reported_eps_age_months", "unverified_period_fields"):
+                metrics.pop(key, None)
+            valuation = replace(valuation, metrics=metrics)
+            item = replace(item, valuation=valuation)
+        # Cached full-provider snapshots can also contain copied fundamentals.
+        # Validate their original field dates before accepting a nonempty EPS.
+        raw_dates = metrics.get("fundamentals_as_of_dates")
+        raw_sources = metrics.get("fundamentals_sources")
+        raw_observations = metrics.get("fundamentals_retrieved_at")
+        dates = dict(raw_dates) if isinstance(raw_dates, dict) else {}
+        sources = dict(raw_sources) if isinstance(raw_sources, dict) else {}
+        observations = dict(raw_observations) if isinstance(raw_observations, dict) else {}
+        raw_fields = metrics.get("fundamentals_fallback_fields")
+        copied = (set(raw_fields) if isinstance(raw_fields, list) else set()) | set(dates) | set(sources)
+        for key in copied:
+            if key not in _FUNDAMENTAL_METRIC_KEYS:
+                continue
+            try:
+                original_date = date.fromisoformat(str(dates[key]))
+                original_retrieved = datetime.fromisoformat(observations[key]) if key in observations else valuation.retrieved_at
+                origin = None if (known_at is not None and utc_timestamp(original_retrieved) > utc_timestamp(known_at)) else (
+                    valuation_field_origin(conn, item.ticker.symbol, key, original_date, str(sources[key]), known_at=known_at)
+                )
+            except (ValueError, KeyError, TypeError):
+                origin = None
+            minimum = min_forecast_date if key in _FORECAST_FALLBACK_METRIC_KEYS else min_fundamental_date
+            if origin is None or not minimum <= origin[0] <= report_date:
+                metrics[key] = None
+                dates.pop(key, None)
+                sources.pop(key, None)
+                observations.pop(key, None)
+                continue
+            dates[key], sources[key] = origin[0].isoformat(), origin[1]
+        if copied:
+            metrics["fundamentals_as_of_dates"] = dates
+            metrics["fundamentals_sources"] = sources
+            metrics["fundamentals_retrieved_at"] = observations
+            metrics["fundamentals_fallback_fields"] = sorted(set(dates) & set(sources))
+            metrics["fundamentals_as_of_date"] = min(dates.values(), default=None)
+            metrics["fundamentals_latest_as_of_date"] = max(dates.values(), default=None)
+            valuation = replace(valuation, metrics=metrics)
+            item = replace(item, valuation=valuation)
+        metrics = sanitize_period_metrics(metrics, valuation.source, observed_on=valuation.as_of_date)
+        valuation = replace(valuation, metrics=metrics)
+        item = replace(item, valuation=valuation)
         missing = [key for key in _FUNDAMENTAL_METRIC_KEYS if metrics.get(key) is None]
         if not missing:
             result.append(item)
@@ -1562,6 +1813,9 @@ def _apply_fundamental_fallbacks(
             key for key in missing if key in _FORECAST_FALLBACK_METRIC_KEYS
         ]
         cached: dict[str, tuple[object, date, str]] = {}
+        cached_periods: dict[str, str] = {}
+        cached_reported: dict[str, str] = {}
+        cached_observations: dict[str, str] = {}
         fallback_options = {
             "before_or_on": report_date,
             # Direct values from price-only snapshots are never trusted as
@@ -1576,11 +1830,19 @@ def _apply_fundamental_fallbacks(
         for names, minimum_date in age_groups:
             if not names:
                 continue
+            direct_evidence: dict[str, str] = {}
+            copied_evidence: dict[str, str] = {}
+            direct_observations: dict[str, str] = {}
+            copied_observations: dict[str, str] = {}
             direct = load_latest_valuation_metrics(
                 conn,
                 item.ticker.symbol,
                 metric_names=names,
                 after_or_on=minimum_date,
+                period_contract=True,
+                period_evidence=direct_evidence,
+                retrieval_evidence=direct_observations,
+                known_at=known_at,
                 **fallback_options,
             )
             provenanced = load_latest_provenanced_valuation_metrics(
@@ -1590,20 +1852,37 @@ def _apply_fundamental_fallbacks(
                 before_or_on=report_date,
                 after_or_on=minimum_date,
                 included_sources=tuple(_PRICE_ONLY_FALLBACK_SOURCES),
+                period_contract=True,
+                period_evidence=copied_evidence,
+                retrieval_evidence=copied_observations,
+                known_at=known_at,
             )
             for key in names:
                 candidates = [
-                    candidate
-                    for candidate in (direct.get(key), provenanced.get(key))
+                    (candidate, evidence, observation)
+                    for candidate, evidence, observation in (
+                        (direct.get(key), direct_evidence, direct_observations),
+                        (provenanced.get(key), copied_evidence, copied_observations),
+                    )
                     if candidate is not None
                 ]
                 if candidates:
-                    cached[key] = max(candidates, key=lambda candidate: candidate[1])
+                    chosen, evidence, observation = max(candidates, key=lambda candidate: candidate[0][1])
+                    cached[key] = chosen[:3]
+                    if chosen[3]:
+                        cached_periods[key] = chosen[3]
+                    if key in evidence:
+                        cached_reported[key] = evidence[key]
+                    if key in observation:
+                        cached_observations[key] = observation[key]
         if not cached:
             result.append(item)
             continue
 
-        merged, filled = _merge_dated_fundamental_values(valuation, cached)
+        merged, filled = _merge_dated_fundamental_values(
+            valuation, cached, metric_periods=cached_periods, reported_eps_periods=cached_reported,
+            metric_retrieved_at=cached_observations,
+        )
         if not filled:
             result.append(item)
             continue
@@ -1630,22 +1909,57 @@ def _apply_fundamental_fallbacks(
 def _merge_dated_fundamental_values(
     valuation: ValuationSnapshot,
     values: dict[str, tuple[object, date, str]],
+    *,
+    metric_periods: dict[str, str] | None = None,
+    reported_eps_periods: dict[str, str] | None = None,
+    reported_eps_period: str | None = None,
+    period_warnings: list[str] | None = None,
+    observed_at: datetime | None = None,
+    metric_retrieved_at: dict[str, str] | None = None,
 ) -> tuple[ValuationSnapshot, list[str]]:
     """Fill missing fundamentals while preserving price/technical provenance."""
     metrics = dict(valuation.metrics)
+    periods = dict(metrics.get("metric_periods") or {})
+    incoming_periods = metric_periods if isinstance(metric_periods, dict) else {}
+    incoming_reported = reported_eps_periods if isinstance(reported_eps_periods, dict) else {}
+    prior_reported = metrics.get("reported_eps_periods")
+    reported = dict(prior_reported) if isinstance(prior_reported, dict) else {}
+    if isinstance(period_warnings, list):
+        prior_warnings = metrics.get("period_warnings")
+        combined = [*(prior_warnings if isinstance(prior_warnings, list) else []), *period_warnings]
+        metrics["period_warnings"] = list(dict.fromkeys(value for value in combined if isinstance(value, str)))
     prior_dates = metrics.get("fundamentals_as_of_dates")
     prior_sources = metrics.get("fundamentals_sources")
     field_dates = dict(prior_dates) if isinstance(prior_dates, dict) else {}
     field_sources = dict(prior_sources) if isinstance(prior_sources, dict) else {}
+    prior_observations = metrics.get("fundamentals_retrieved_at")
+    field_observations = dict(prior_observations) if isinstance(prior_observations, dict) else {}
     prior_fields = metrics.get("fundamentals_fallback_fields")
     fields = set(prior_fields) if isinstance(prior_fields, list) else set()
     filled: list[str] = []
     for key, (value, as_of_date, source) in values.items():
         if value is None or metrics.get(key) is not None:
             continue
+        if key in PERIOD_REQUIREMENTS and incoming_periods.get(key) not in PERIOD_REQUIREMENTS[key]:
+            continue
+        if key in NASDAQ_REPORTED_PERIODS and "nasdaq" in source.lower():
+            proof = incoming_reported.get(key)
+            if (incoming_periods.get(key) != NASDAQ_REPORTED_PERIODS[key]
+                    or not reported_quarter_is_current(proof, as_of_date) or _metric_number(value) is None):
+                continue
+            reported[key] = proof
+        else:
+            reported.pop(key, None)
         metrics[key] = value
+        if incoming_periods.get(key):
+            periods[key] = incoming_periods[key]
         field_dates[key] = as_of_date.isoformat()
         field_sources[key] = source
+        field_observations.pop(key, None)
+        if metric_retrieved_at and key in metric_retrieved_at:
+            field_observations[key] = metric_retrieved_at[key]
+        elif observed_at is not None:
+            field_observations[key] = utc_timestamp(observed_at).isoformat()
         fields.add(key)
         filled.append(key)
 
@@ -1656,18 +1970,31 @@ def _merge_dated_fundamental_values(
         eps = _metric_number(metrics.get(eps_key))
         if last_close is not None and eps is not None and eps > 0:
             metrics[pe_key] = round(last_close / eps, 4)
+            if eps_key in periods:
+                periods[pe_key] = periods[eps_key]
             if eps_key in field_dates:
                 field_dates[pe_key] = str(field_dates[eps_key])
                 field_sources[pe_key] = str(field_sources.get(eps_key, ""))
+                field_observations.pop(pe_key, None)
+                if eps_key in field_observations:
+                    field_observations[pe_key] = field_observations[eps_key]
                 fields.add(pe_key)
                 if pe_key not in filled:
                     filled.append(pe_key)
 
+    if reported:
+        metrics["reported_eps_periods"] = reported
+        metrics["reported_eps_period"] = reported.get("latest_reported_eps") or max(reported.values())
+    elif isinstance(reported_eps_period, str):
+        metrics["reported_eps_period"] = reported_eps_period
     if not filled:
-        return valuation, []
+        return replace(valuation, metrics=metrics), []
     metrics["fundamentals_fallback_fields"] = sorted(fields)
     metrics["fundamentals_as_of_dates"] = field_dates
     metrics["fundamentals_sources"] = field_sources
+    metrics["fundamentals_retrieved_at"] = field_observations
+    metrics["metric_periods"] = periods
+    metrics["period_schema_version"] = PERIOD_SCHEMA_VERSION
     dated = [str(value) for value in field_dates.values() if value]
     if dated:
         metrics["fundamentals_as_of_date"] = min(dated)
@@ -1688,7 +2015,7 @@ def _metric_number(value: object) -> float | None:
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
     number = float(value)
-    return number if number == number else None
+    return number if isfinite(number) else None
 
 
 def _apply_earnings_fallbacks(
@@ -1723,13 +2050,14 @@ def _apply_earnings_fallbacks(
         # Resolve only observations inside the same knowledge cutoff. The live
         # observation was persisted above and must pass that cutoff too.
         chosen = cached
-        if chosen is None or chosen.earnings_date < report_date or not schedule_is_fresh(chosen, report_date):
+        is_past = chosen is not None and schedule_has_passed(chosen, item.ticker.market, report_date, known_at)
+        if chosen is None or is_past or not schedule_is_fresh(chosen, report_date):
             if chosen is not None:
                 result.append(
                     replace(
                         item,
                         earnings=None,
-                        last_earnings=chosen if chosen.earnings_date < report_date else None,
+                        last_earnings=chosen if is_past else None,
                         warnings=[
                             *item.warnings,
                             (
@@ -1759,7 +2087,7 @@ def _apply_estimate_revision_history(
             result.append(item)
             continue
         prior = load_latest_valuation_snapshot(conn, item.ticker.symbol, before_or_on=anchor)
-        if not prior:
+        if not prior or prior.as_of_date < anchor - timedelta(days=7):
             result.append(item)
             continue
         metrics = dict(item.valuation.metrics)
@@ -1777,17 +2105,41 @@ def _fill_revision_metric(
 ) -> None:
     if metrics.get(revision_key) is not None:
         return
+    # Relative labels roll over after earnings. Two '+1q' or '+1y' rows
+    # cannot establish a revision unless their absolute fiscal period agrees.
+    expected_period = "NEXT_FY" if source_key == "next_fy_revenue" else "NEXT_QUARTER"
+    for candidate in (metrics, prior_metrics):
+        periods = candidate.get("metric_periods")
+        if (candidate.get("period_schema_version") != PERIOD_SCHEMA_VERSION
+                or isinstance(candidate.get("period_schema_version"), bool)
+                or not isinstance(periods, dict) or periods.get(source_key) != expected_period):
+            return
+    current_ends = metrics.get("metric_period_ends")
+    prior_ends = prior_metrics.get("metric_period_ends")
+    if not isinstance(current_ends, dict) or not isinstance(prior_ends, dict):
+        return
+    try:
+        period_end = date.fromisoformat(current_ends.get(source_key, ""))
+        old_period_end = date.fromisoformat(prior_ends.get(source_key, ""))
+    except (TypeError, ValueError):
+        return
+    if period_end != old_period_end:
+        return
     current = metrics.get(source_key)
     prior = prior_metrics.get(source_key)
-    if not isinstance(current, (int, float)) or not isinstance(prior, (int, float)):
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value)
+           for value in (current, prior)):
         return
-    if current != current or prior != prior or prior == 0:
+    if prior <= 0:
         return
     metrics[revision_key] = round((float(current) - float(prior)) / abs(float(prior)) * 100.0, 2)
+    metrics["metric_periods"] = {**metrics["metric_periods"], revision_key: expected_period}
+    metrics["metric_period_ends"] = {**current_ends, revision_key: period_end.isoformat()}
 
 
 def _has_usable_valuation(metrics: dict[str, object]) -> bool:
-    return metrics.get("last_close") is not None
+    close = _metric_number(metrics.get("last_close"))
+    return close is not None and close > 0
 
 
 def _valuation_price_date(valuation: object) -> date:
@@ -1815,6 +2167,7 @@ def _fetch_one_ticker(
     fetch_nasdaq_price_fallback: bool = False,
     fetch_coinbase_crypto_price_fallback: bool = False,
     fetch_yahoo_chart_price_fallback: bool = False,
+    fetch_us_chart_price_fallback: bool = False,
     fetch_nasdaq_fundamental_fallback: bool = False,
     fetch_earnings_calendar: bool = False,
     fetch_nasdaq_earnings_calendar: bool | None = None,
@@ -1864,6 +2217,11 @@ def _fetch_one_ticker(
                     f"估值資料取得失敗（已重試 {_VALUATION_MAX_RETRIES + 1} 次）；"
                     "詳細錯誤請見執行日誌。"
                 )
+
+    if valuation is not None:
+        valuation = replace(valuation, metrics=sanitize_period_metrics(
+            valuation.metrics, valuation.source, observed_on=valuation.as_of_date,
+        ))
 
     if fetch_earnings_calendar and fetch_valuation and ticker.has_earnings:
         try:
@@ -1948,6 +2306,67 @@ def _fetch_one_ticker(
             logger.warning("Nasdaq price fallback failed for %s", ticker.symbol, exc_info=True)
             warnings.append("Nasdaq 美股價格備援暫時無法取得；本次不顯示最新價格。")
 
+    if fetch_us_chart_price_fallback and ticker.market == "us":
+        cutoff = last_completed_daily_date("us", datetime.now(timezone.utc))
+        if price_fallback_as_of is not None:
+            cutoff = min(cutoff, price_fallback_as_of)
+        price_day = (
+            _valuation_price_date(valuation)
+            if valuation is not None and _has_usable_valuation(valuation.metrics)
+            else None
+        )
+        if price_day is None or _completed_market_sessions_between(
+            price_day, cutoff + timedelta(days=1), market="us",
+        ) > 0:
+            try:
+                chart = fetch_yahoo_chart_price_valuation(ticker, as_of=cutoff)
+                chart_day = _valuation_price_date(chart)
+                if (
+                    _has_usable_valuation(chart.metrics)
+                    and chart_day <= cutoff
+                    and (price_day is None or chart_day > price_day)
+                ):
+                    # Replace only prices/technicals. Each existing company
+                    # field keeps its own observation date and source.
+                    if valuation is not None and ticker.has_fundamentals:
+                        dates = valuation.metrics.get("fundamentals_as_of_dates") or {}
+                        sources = valuation.metrics.get("fundamentals_sources") or {}
+                        values = {}
+                        observed_day = datetime.now(timezone.utc).date()
+                        field_cutoff = min(price_fallback_as_of or observed_day, observed_day)
+                        for key in _FUNDAMENTAL_METRIC_KEYS:
+                            value = valuation.metrics.get(key)
+                            if value is None:
+                                continue
+                            try:
+                                original_date = date.fromisoformat(str(dates.get(key, valuation.as_of_date)))
+                                original_source = sources.get(key, valuation.source)
+                            except (AttributeError, TypeError, ValueError):
+                                # Bad company-field provenance must not prevent
+                                # an independently verified price from updating.
+                                continue
+                            if not original_source or original_date > field_cutoff:
+                                continue
+                            values[key] = (value, original_date, original_source)
+                        chart, _ = _merge_dated_fundamental_values(
+                            chart, values, metric_periods=valuation.metrics.get("metric_periods"),
+                            reported_eps_periods=valuation.metrics.get("reported_eps_periods"),
+                            reported_eps_period=valuation.metrics.get("reported_eps_period"),
+                            period_warnings=valuation.metrics.get("period_warnings"),
+                            observed_at=valuation.retrieved_at,
+                            metric_retrieved_at=valuation.metrics.get("fundamentals_retrieved_at"),
+                        )
+                    valuation = chart
+                    warnings.append(
+                        "原來源未補齊收盤；已由獨立 Yahoo Chart 日線更新美股價格至 "
+                        f"{chart_day.isoformat()}。"
+                    )
+                else:
+                    warnings.append("Yahoo Chart 尚未提供較新完整美股日線；保留原價格日期。")
+            except Exception:
+                logger.warning("Yahoo chart US close fallback failed for %s", ticker.symbol, exc_info=True)
+                warnings.append("Yahoo Chart 美股日線備援暫時無法取得；保留有原始日期的有效資料。")
+
     if (
         fetch_coinbase_crypto_price_fallback
         and ticker.market == "crypto"
@@ -1961,7 +2380,16 @@ def _fetch_one_ticker(
             warnings.append("Yahoo Finance 不可用；已改用 Coinbase Exchange 公開日 K 線補足加密資產價格。")
         except Exception:
             logger.warning("Coinbase crypto price fallback failed for %s", ticker.symbol, exc_info=True)
-            warnings.append("Coinbase 加密資產價格備援暫時無法取得；本次不顯示最新價格。")
+            warnings.append("Coinbase 加密資產價格備援暫時無法取得；將嘗試獨立現貨來源。")
+
+    if (fetch_coinbase_crypto_price_fallback and ticker.market == "crypto"
+            and (valuation is None or not _has_usable_valuation(valuation.metrics))):
+        try:
+            valuation = fetch_kraken_crypto_price_valuation(ticker, as_of=price_fallback_as_of)
+            warnings.append("已改用 Kraken 官方現貨完整日線補足加密資產價格與技術指標。")
+        except Exception:
+            logger.warning("Kraken crypto fallback failed for %s", ticker.symbol, exc_info=True)
+            warnings.append("加密資產完整日線備援暫時不可用；將保留有原始日期的有效快取。")
 
     if (
         fetch_nasdaq_fundamental_fallback
@@ -1975,9 +2403,16 @@ def _fetch_one_ticker(
             values = {
                 key: (value, nasdaq_fundamentals.as_of_date, nasdaq_fundamentals.source)
                 for key, value in nasdaq_fundamentals.metrics.items()
-                if value is not None
+                if value is not None and key in _FUNDAMENTAL_METRIC_KEYS
             }
-            valuation, filled = _merge_dated_fundamental_values(valuation, values)
+            valuation, filled = _merge_dated_fundamental_values(
+                valuation, values,
+                metric_periods=nasdaq_fundamentals.metrics.get("metric_periods") if nasdaq_fundamentals.metrics.get("period_schema_version") == PERIOD_SCHEMA_VERSION else None,
+                reported_eps_periods=nasdaq_fundamentals.metrics.get("reported_eps_periods"),
+                reported_eps_period=nasdaq_fundamentals.metrics.get("reported_eps_period"),
+                period_warnings=nasdaq_fundamentals.metrics.get("period_warnings"),
+                observed_at=nasdaq_fundamentals.retrieved_at,
+            )
             if filled:
                 warnings.append(
                     "Yahoo Finance 基本面暫時不可用；已改用 Nasdaq 公開摘要與 EPS 補足 "

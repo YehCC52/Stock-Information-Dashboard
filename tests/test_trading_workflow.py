@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 import pytest
 
+from stock_daily_research.market_sessions import is_market_session
 from stock_daily_research.models import (
     AppSettings,
     DailyReport,
@@ -45,9 +46,22 @@ def _item(
     position: PositionConfig | None = None,
 ) -> TickerReport:
     closes = closes or [80.0 + index * 0.4 for index in range(60)]
-    start = date(2026, 4, 1)
-    dates = [(start + timedelta(days=index)).isoformat() for index in range(len(closes))]
+    # At 2026-07-16 08:00 UTC Taiwan has closed; the US session has not.
+    price_date = date(2026, 7, 16) if market in {"twse", "tpex"} else date(2026, 7, 15)
+    dates = []
+    cursor = price_date
+    while len(dates) < len(closes):
+        if is_market_session(cursor, market):
+            dates.append(cursor.isoformat())
+        cursor -= timedelta(days=1)
+    dates.reverse()
     metrics = {
+        "period_schema_version": 1,
+        "metric_periods": {"forward_pe": "NTM"},
+        "technical_history_version": 4,
+        "price_history_as_of_date": price_date.isoformat(),
+        "price_basis": "completed_daily_close",
+        "price_history_complete": True,
         "last_close": closes[-1],
         "previous_close": closes[-2],
         "market_cap": 100_000_000_000,
@@ -96,7 +110,7 @@ def _item(
             as_of_date=date(2026, 7, 16),
             source="test",
             metrics=metrics,
-            retrieved_at=datetime(2026, 7, 16, tzinfo=timezone.utc),
+            retrieved_at=datetime(2026, 7, 16, 8, tzinfo=timezone.utc),
         ),
         earnings=None,
     )
@@ -221,7 +235,7 @@ def test_execution_plan_requires_all_hard_gates_and_sizes_by_risk_budget() -> No
 
 
 def test_execution_plan_keeps_missing_setup_as_watch_not_blocked() -> None:
-    item = _item()
+    item = _item(closes=[80.0 + index * 0.4 for index in range(58)] + [95.0, 90.0])
     metrics = item.valuation.metrics
     metrics.update({
         "last_close": 90.0,
