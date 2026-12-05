@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -744,6 +745,51 @@ def test_taiwan_official_close_fallback_does_not_invent_technical_or_eps_data() 
     assert result.valuation.metrics["price_history_as_of_date"] == "2026-04-28"
     assert result.valuation.source == runner.TAIWAN_OFFICIAL_PRICE_SOURCE
     assert any("TWSE/TPEx 官方收盤資料" in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize(("prior_session", "reported_change", "expected_previous"), [
+    (date(2026, 4, 24), None, 100.0),
+    (date(2026, 4, 23), None, None),
+    (date(2026, 4, 24), -5.0, 94.736842),
+    (date(2026, 4, 24), 0.0, 90.0),
+])
+def test_taiwan_price_fallback_preserves_verified_previous_close(
+    prior_session, reported_change, expected_previous,
+) -> None:
+    ticker = TickerConfig(symbol="0050.TW", company_name="元大台灣50", market="twse", currency="TWD")
+    session = date(2026, 4, 27)
+    current = TaiwanMarketStockSnapshot(
+        as_of_date=session,
+        market=ticker.market,
+        symbol=ticker.symbol,
+        company_name=ticker.company_name,
+        industry_code="",
+        industry_name="未分類",
+        close=90.0,
+        change_pct=0.0,
+        trading_shares=1000.0,
+        turnover_twd=90_000.0,
+        foreign_net_shares=None,
+        investment_trust_net_shares=None,
+        dealer_net_shares=None,
+        institutional_net_shares=None,
+        source=runner.TAIWAN_OFFICIAL_PRICE_SOURCE,
+        retrieved_at=datetime(2026, 4, 27, 8, tzinfo=timezone.utc),
+    )
+    prior = replace(current, as_of_date=prior_session, close=100.0)
+    exchange_rows = []
+    if reported_change is not None:
+        exchange_rows = [replace(current, change_pct=reported_change, source="TWSE MI_INDEX")]
+    item = TickerReport(ticker=ticker, articles=[], x_signals=[], valuation=None, earnings=None)
+
+    result = _apply_taiwan_official_price_fallbacks(
+        [item], exchange_rows, session, cached_quotes=[prior, current],
+    )[0]
+
+    assert result.valuation is not None
+    assert result.valuation.metrics["last_close"] == 90.0
+    assert result.valuation.metrics["price_history_as_of_date"] == session.isoformat()
+    assert result.valuation.metrics["previous_close"] == expected_previous
 
 
 def test_taiwan_official_close_fallback_derives_rsi_from_history() -> None:

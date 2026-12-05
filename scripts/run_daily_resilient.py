@@ -37,6 +37,7 @@ LOCK_PATH = LOG_DIR / "daily-run.lock"
 TIMEZONE = ZoneInfo("Asia/Taipei")
 BACKFILL_LOOKBACK_DAYS = 7
 CORE_REFRESH_FAILURE_MARKERS = (
+    "10MA 資料未完整驗證",
     "最新完整交易日行情尚未取得",
     "FINRA 美股槓桿統計暫時無法更新",
     "Yahoo Finance 連線或暫時限流",
@@ -321,6 +322,18 @@ def _write_status(
         "updated_at": updated_at or now,
         "checked_at": now,
     }
+    # Report publication and 10MA data availability are separate facts.
+    # A successfully published outage notice must not claim valid prices.
+    if mode == "unavailable":
+        payload["sma10_data_status"] = "FAILED"
+    else:
+        monitor_path = report_output_dir(REPORTS_DIR, report_date) / f"{report_date.isoformat()}-sma10.json"
+        try:
+            monitor = json.loads(monitor_path.read_text(encoding="utf-8"))
+            if monitor.get("report_date") == report_date.isoformat() and monitor.get("status") in {"SUCCESS", "REUSED", "DEGRADED", "FAILED"}:
+                payload["sma10_data_status"] = monitor["status"]
+        except (OSError, ValueError, AttributeError):
+            pass
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=".daily-run-status.", suffix=".tmp", dir=LOG_DIR
     )

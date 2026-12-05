@@ -214,8 +214,17 @@ def _evidence_fingerprint(report: DailyReport) -> str:
     """Ignore retrieval/run timestamps, retaining all analytical inputs."""
     def evidence(value):
         if isinstance(value, dict):
-            return {k: evidence(v) for k, v in value.items()
-                    if k not in {"generated_at", "retrieved_at", "source_retrieved_at"}}
+            result = {}
+            for key, item in value.items():
+                if key in {"generated_at", "retrieved_at", "source_retrieved_at", "run_id", "is_new_event"}:
+                    continue
+                if key == "sma10_monitor":
+                    if not item:
+                        continue
+                    if isinstance(item, dict) and item.get("status") in {"SUCCESS", "REUSED"}:
+                        item = {**item, "status": "AVAILABLE"}
+                result[key] = evidence(item)
+            return result
         if isinstance(value, (list, tuple)):
             return [evidence(v) for v in value]
         return value

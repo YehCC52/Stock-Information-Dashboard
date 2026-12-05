@@ -12,6 +12,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node", help="Node executable (auto-detected by default)")
+    parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "output" / "report-acceptance",
+                        help="Isolated browser acceptance output directory")
     args = parser.parse_args()
     bundled_node = Path("/Users/ycc/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node")
     node = args.node or shutil.which("node") or (str(bundled_node) if bundled_node.is_file() else None)
@@ -19,8 +21,8 @@ def main():
         parser.error("Node is required; no browser verification was performed")
     commands = [
         [sys.executable, "-m", "pytest", "tests/", "-q"],
-        [sys.executable, "scripts/build_report_acceptance.py"],
-        [node, "scripts/verify_report_browser.cjs", "--manifest", "output/report-acceptance/manifest.json", "--prove-oracle"],
+        [sys.executable, "scripts/build_report_acceptance.py", "--output", str(args.output.resolve())],
+        [node, "scripts/verify_report_browser.cjs", "--manifest", str(args.output.resolve() / "manifest.json"), "--prove-oracle"],
     ]
     for command in commands:
         completed = subprocess.run(command, cwd=PROJECT_ROOT, check=False)

@@ -164,6 +164,48 @@ def period_safety_case(root: Path):
     }}
 
 
+def sma10_safety_case(root: Path):
+    """Literal synthetic 10MA values for market/mobile browser acceptance."""
+    root.mkdir(parents=True, exist_ok=True)
+    at = datetime.fromisoformat("2026-12-04T08:00:00+08:00")
+    day = date(2026, 12, 3)
+    symbols = ["MU", "NVDA", "TSM", "GOOGL", "MRVL", "AVGO", "PLTR", "SPCX",
+               "AMD", "MSTR", "AAOI", "LITE", "COHR", "CRWD", "TSLA"]
+    tickers = [TickerConfig(symbol, symbol, position=PositionConfig(status="holding")) for symbol in symbols]
+    tickers += [TickerConfig("2330.TW", "台積電", market="twse", currency="TWD"),
+                TickerConfig("BTC-USD", "Bitcoin", market="crypto", has_fundamentals=False)]
+    items = []
+    for ticker in tickers:
+        price = 98.0 if ticker.symbol == "GOOGL" else 100.0
+        metrics = {"last_close": price, "previous_close": price, "sma_10": 100.0,
+                   "sma_20": 95.0, "sma_60": 90.0, "sma_120": 80.0,
+                   "rsi_14": 50.0, "price_basis": "completed_daily_close",
+                   "price_history_as_of_date": day.isoformat(), "technical_history_version": 4}
+        items.append(TickerReport(ticker, [], [], ValuationSnapshot(ticker.symbol, day,
+                                  "Synthetic acceptance only", metrics, at), None))
+    rows = []
+    for symbol in symbols:
+        if symbol == "TSLA":
+            rows.append({"symbol": symbol, "quality": "SOURCE_CONFLICT", "signal": "SIGNAL_UNAVAILABLE",
+                         "reason": "同日收盤價來源衝突，暫停減碼參考", "as_of_date": day.isoformat(), "close": 100.0})
+        else:
+            is_reduce = symbol == "GOOGL"
+            rows.append({"symbol": symbol, "quality": "VERIFIED", "as_of_date": day.isoformat(),
+                         "close": 98.0 if is_reduce else 100.0, "sma10": 100.0,
+                         "deviation_pct": -2.0 if is_reduce else 0.0, "near_ma": True,
+                         "signal": "REDUCE_CANDIDATE" if is_reduce else "ABOVE_OR_ON",
+                         "reason": "連續兩個交易日收盤跌破 10MA，可評估持倉風險" if is_reduce else "未觸發 10MA 減碼參考"})
+    report = DailyReport(at.date(), at, items, settings=AppSettings(), sma10_monitor={
+        "status": "DEGRADED", "report_date": at.date().isoformat(), "target_date": day.isoformat(),
+        "requested_count": 15, "verified_count": 14,
+        "priority_symbols": ["GOOGL", "CRWD", "PLTR", "TSLA", "SPCX"], "rows": rows,
+    })
+    path = root / "sma10-safety.html"
+    path.write_text(render_html_report(report), encoding="utf-8")
+    return {"id": "sma10-separate-entry-and-reduction", "at": at.isoformat(), "html": str(path.resolve()),
+            "priority_count": 5, "monitor_count": 15}
+
+
 def generate_browser_manifest(output: Path) -> Path:
     output.mkdir(parents=True, exist_ok=True)
     cases = []
@@ -172,5 +214,6 @@ def generate_browser_manifest(output: Path) -> Path:
         cases.append(manifest)
     path = output / "manifest.json"
     safety_cases = [period_safety_case(output / "period-safety")]
-    path.write_text(json.dumps({"cases": cases, "safety_cases": safety_cases}, ensure_ascii=False, indent=2), encoding="utf-8")
+    sma10_case = sma10_safety_case(output / "sma10-safety")
+    path.write_text(json.dumps({"cases": cases, "safety_cases": safety_cases, "sma10_case": sma10_case}, ensure_ascii=False, indent=2), encoding="utf-8")
     return path

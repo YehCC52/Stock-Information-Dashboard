@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict
@@ -78,6 +79,72 @@ CREATE TABLE IF NOT EXISTS valuation_snapshots (
   metric_value TEXT,
   retrieved_at TEXT NOT NULL,
   UNIQUE(ticker, as_of_date, source, metric_name)
+);
+
+-- Separate source observations from the selected technical result. A source
+-- correction appends a new value instead of rewriting the original evidence.
+CREATE TABLE IF NOT EXISTS sma10_instruments (
+  instrument_id TEXT PRIMARY KEY,
+  symbol TEXT NOT NULL,
+  company_name TEXT NOT NULL,
+  market TEXT NOT NULL,
+  currency TEXT NOT NULL,
+  valid_from TEXT,
+  identity_source TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS sma10_price_observations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  instrument_id TEXT NOT NULL,
+  session_date TEXT NOT NULL,
+  source TEXT NOT NULL,
+  adjustment_type TEXT NOT NULL,
+  open REAL,
+  high REAL,
+  low REAL,
+  close REAL NOT NULL,
+  volume REAL,
+  fingerprint TEXT NOT NULL,
+  retrieved_at TEXT NOT NULL,
+  source_reference TEXT NOT NULL DEFAULT '',
+  UNIQUE(instrument_id, session_date, source, adjustment_type, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_sma10_observation_lookup
+  ON sma10_price_observations(instrument_id, session_date, source, retrieved_at);
+CREATE TABLE IF NOT EXISTS sma10_source_fetches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  instrument_id TEXT NOT NULL,
+  target_date TEXT NOT NULL,
+  source TEXT NOT NULL,
+  retrieved_at TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sma10_fetch_lookup
+  ON sma10_source_fetches(instrument_id, target_date, source, retrieved_at);
+CREATE TABLE IF NOT EXISTS sma10_alpha_quota (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  quota_day TEXT NOT NULL,
+  symbol TEXT NOT NULL,
+  reserved_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sma10_alpha_quota_day ON sma10_alpha_quota(quota_day);
+CREATE TABLE IF NOT EXISTS sma10_signal_episodes (
+  instrument_id TEXT NOT NULL,
+  first_below_date TEXT NOT NULL,
+  signal_date TEXT NOT NULL,
+  rule_version TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(instrument_id, first_below_date, rule_version)
+);
+CREATE TABLE IF NOT EXISTS sma10_runs (
+  run_id TEXT PRIMARY KEY,
+  report_date TEXT NOT NULL,
+  target_date TEXT,
+  generated_at TEXT NOT NULL,
+  status TEXT NOT NULL,
+  requested_count INTEGER NOT NULL,
+  verified_count INTEGER NOT NULL,
+  results_json TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS backtest_price_bars (
   ticker TEXT NOT NULL,
@@ -467,6 +534,26 @@ def init_db(path: str | Path) -> sqlite3.Connection:
     """)
     conn.commit()
     return conn
+
+
+def backup_database(conn: sqlite3.Connection, destination: str | Path) -> Path:
+    """Create a consistent SQLite backup without replacing an existing file."""
+    target = Path(destination)
+    if conn.in_transaction:
+        raise RuntimeError("Commit or roll back the active transaction before backing up")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # O_EXCL avoids replacing a backup created by another process between a
+    # preliminary existence check and opening the SQLite destination.
+    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(descriptor)
+    try:
+        with sqlite3.connect(target) as backup:
+            conn.backup(backup)
+        target.chmod(0o600)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    return target
 
 
 def _migrate_schema(conn: sqlite3.Connection) -> None:

@@ -6,6 +6,7 @@ import socket
 import sys
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from dataclasses import replace
@@ -35,6 +36,7 @@ from .models import (
 from .news import GoogleNewsRssProvider
 from .notify import build_daily_summary, build_telegram_notifier
 from .premarket import fetch_overnight_premarket
+from .sma10 import build_sma10_monitor
 from .taiwan_market import MARKET_HISTORY_SESSIONS, TaiwanMarketDataProvider
 from .earnings import knowledge_cutoff, schedule_is_fresh, schedule_has_passed, utc_timestamp
 from .taifex import TaifexInstitutionalProvider
@@ -925,8 +927,9 @@ def run_daily(
             cached_quotes = _cached_taiwan_quote_history(conn, ticker_reports, actual_report_date)
             ticker_reports = _apply_taiwan_official_price_fallbacks(
                 ticker_reports,
-                [*official_history, *cached_quotes, *taiwan_market_stocks, *taiwan_quote_history],
+                [*official_history, *taiwan_quote_history, *taiwan_market_stocks],
                 actual_report_date,
+                cached_quotes=cached_quotes,
             )
         if fetch_valuation and taiwan_official_valuations:
             ticker_reports = _apply_taiwan_official_valuations(
@@ -994,6 +997,36 @@ def run_daily(
                     + "；".join(integrity_blockers)
                 )
 
+        sma10_monitor: dict[str, object] = {}
+        if config.settings.sma10.enabled:
+            try:
+                sma10_monitor = build_sma10_monitor(
+                    conn, tickers, config.settings.sma10, actual_report_date,
+                    datetime.now(zone) if is_current_report else news_as_of,
+                    online=bool(fetch_valuation and not offline and is_current_report
+                                and (yahoo_finance_available or nasdaq_finance_available
+                                     or config.settings.sma10.alpha_vantage_enabled)),
+                    current_report=is_current_report,
+                    max_workers=max_workers,
+                )
+            except Exception:
+                logger.exception("10MA monitor failed without blocking the daily report")
+                sma10_monitor = {
+                    "status": "FAILED", "report_date": actual_report_date.isoformat(), "target_date": None,
+                    "requested_count": len(config.settings.sma10.symbols), "verified_count": 0,
+                    "priority_symbols": list(config.settings.sma10.priority_symbols),
+                    "rows": [{"symbol": symbol, "quality": "FETCH_FAILED",
+                              "signal": "SIGNAL_UNAVAILABLE", "reason": "10MA 資料暫時無法確認"}
+                             for symbol in config.settings.sma10.symbols],
+                }
+            if sma10_monitor.get("status") in {"FAILED", "DEGRADED"}:
+                global_warnings.append(
+                    f"10MA 資料未完整驗證（{sma10_monitor.get('verified_count', 0)}/"
+                    f"{sma10_monitor.get('requested_count', 0)}）；受影響標的暫停減碼參考。"
+                )
+            if is_current_report and datetime.now(zone).date() == actual_report_date:
+                generated_at = datetime.now(zone)
+
         global_warnings = _compact_global_warnings(global_warnings)
         report_path = report_output_dir(output_dir, actual_report_date) / f"{actual_report_date.isoformat()}.html"
         preliminary_report = DailyReport(
@@ -1015,6 +1048,7 @@ def run_daily(
             post_earnings_reviews=post_earnings_reviews,
             trade_journal=trade_journal,
             settings=config.settings,
+            sma10_monitor=sma10_monitor,
         )
         # A historical view filters observations by its old cutoff. Saving
         # that projection over the price day's cache could erase later-known
@@ -1111,6 +1145,7 @@ def run_daily(
         ticker_history=ticker_history,
         history_overview=history_overview,
         settings=config.settings,
+        sma10_monitor=sma10_monitor,
     )
     report = derive_portfolio_weights(report)
     write_report(report, output_dir, local_api_token=get_or_create_local_api_token())
@@ -1514,6 +1549,8 @@ def _apply_taiwan_official_price_fallbacks(
     ticker_reports: list[TickerReport],
     market_stocks: list[TaiwanMarketStockSnapshot],
     report_date: date,
+    *,
+    cached_quotes: Sequence[TaiwanMarketStockSnapshot] = (),
 ) -> list[TickerReport]:
     """Use a recent TWSE/TPEx official close when the quote provider is down.
 
@@ -1525,19 +1562,21 @@ def _apply_taiwan_official_price_fallbacks(
     empty because they are not present in the price feed. A stale official row
     is never relabelled as a current close.
     """
-    latest_by_key: dict[tuple[str, str], TaiwanMarketStockSnapshot] = {}
-    history_by_key: defaultdict[tuple[str, str], list[TaiwanMarketStockSnapshot]] = defaultdict(list)
-    for stock in market_stocks:
-        if stock.market not in {"twse", "tpex"} or stock.as_of_date > report_date:
-            continue
-        if (market_calendar_known(stock.market, stock.as_of_date.year)
-                and not is_market_session(stock.as_of_date, stock.market)):
-            continue
-        key = (stock.market, stock.symbol)
-        history_by_key[key].append(stock)
-        prior = latest_by_key.get(key)
-        if prior is None or stock.as_of_date > prior.as_of_date:
-            latest_by_key[key] = stock
+    history_by_key: defaultdict[
+        tuple[str, str], dict[date, tuple[TaiwanMarketStockSnapshot, bool]]
+    ] = defaultdict(dict)
+    # Chart history has closing prices and volume. The exchange rows also
+    # report changes and take precedence on dates covered by both.
+    for quotes, has_reported_change in ((cached_quotes, False), (market_stocks, True)):
+        for stock in quotes:
+            if stock.market not in {"twse", "tpex"} or stock.as_of_date > report_date:
+                continue
+            if (market_calendar_known(stock.market, stock.as_of_date.year)
+                    and not is_market_session(stock.as_of_date, stock.market)):
+                continue
+            history_by_key[(stock.market, stock.symbol)][stock.as_of_date] = (
+                stock, has_reported_change,
+            )
 
     result: list[TickerReport] = []
     for item in ticker_reports:
@@ -1547,10 +1586,11 @@ def _apply_taiwan_official_price_fallbacks(
         ):
             result.append(item)
             continue
-        stock = latest_by_key.get((item.ticker.market, item.ticker.symbol))
-        if stock is None:
+        quotes_by_date = history_by_key.get((item.ticker.market, item.ticker.symbol))
+        if not quotes_by_date:
             result.append(item)
             continue
+        stock, has_reported_change = quotes_by_date[max(quotes_by_date)]
         age_sessions = _completed_market_sessions_between(
             stock.as_of_date,
             report_date,
@@ -1576,24 +1616,20 @@ def _apply_taiwan_official_price_fallbacks(
         metrics.update(empty_analyst_target_metrics())
         metrics.update(empty_estimate_metrics())
         metrics.update(empty_technical_indicators())
+        contiguous = _contiguous_taiwan_dates(list(quotes_by_date), item.ticker.market)
+        history = [quotes_by_date[day][0] for day in contiguous]
         previous_close: float | None = None
-        denominator = 1.0 + stock.change_pct / 100.0
-        if denominator > 0:
-            previous_close = round(stock.close / denominator, 6)
+        if has_reported_change:
+            denominator = 1.0 + stock.change_pct / 100.0
+            if denominator > 0:
+                previous_close = round(stock.close / denominator, 6)
+        elif len(history) >= 2 and history[-1].as_of_date == stock.as_of_date:
+            previous_close = history[-2].close
         metrics.update({
             "last_close": stock.close,
             "previous_close": previous_close,
             "price_history_as_of_date": stock.as_of_date.isoformat(),
         })
-        history = sorted(
-            {
-                snapshot.as_of_date: snapshot
-                for snapshot in history_by_key[(item.ticker.market, item.ticker.symbol)]
-            }.values(),
-            key=lambda snapshot: snapshot.as_of_date,
-        )
-        contiguous = set(_contiguous_taiwan_dates([row.as_of_date for row in history], item.ticker.market))
-        history = [row for row in history if row.as_of_date in contiguous]
         if len(history) >= 2:
             # Official TWSE/TPEx rows are close/volume data rather than full
             # OHLC bars.  Keep the frame close/volume-only so RSI, moving

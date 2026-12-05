@@ -121,6 +121,23 @@ Outputs:
 - Daily 唯一閱讀主檔：`daily/YYYY/MM/YYYY-MM-DD-daily.html` 與 `.md`。
 - SQLite database: `data/stock_daily.sqlite3`
 
+### 美股 10MA 減碼參考
+
+`settings.sma10` 設定獨立的美股監控清單與優先追蹤清單。10MA 只用於持倉風險／減碼觀察，不參與既有右側加碼評分。首次收盤跌破為觀察，連續兩個交易日跌破可評估減碼，之後持續觀察；不自動下單，也不假設使用者已經交易。距 10MA 的 2% 提示只是接近均線資訊。
+
+系統保留 Yahoo 與 Nasdaq 各自的來源觀察、價格日期及修正紀錄；雙來源歷史收盤須在設定的容許差內一致，且交易日、證券身分、OHLCV 和拆股狀態通過檢查，才顯示 10MA 減碼參考。Yahoo `Close` 使用拆股調整口徑，不使用含股息調整的 `Adj Close` 計算；遇拆股時，只使用拆股後的完整日線。單一來源、過期、衝突或資料不足都會標示原因，並保留來源日期。SPCX 的 SpaceX 資料自 2026-06-12 起分開辨識，不沿用先前 ETF 行情。
+
+隨日報輸出 `reports/YYYY/MM/YYYY-MM-DD-sma10.json` 與 `-sma10.csv`。資料日是最新已完成美股交易日；非交易日不重複建立同一輪減碼事件。JSON 與畫面記錄最近五個交易日的完整驗證次數，未實際運行的日期標示待驗證。查詢本機紀錄或備份資料庫：
+
+```sh
+python -m stock_daily_research.sma10_cli inspect
+python -m stock_daily_research.sma10_cli backup --output data/backups/stock_daily-backup.sqlite3
+```
+
+備份檔不會覆蓋既有檔案。還原時先停止排程及本機 Save API，保留目前資料庫，再將備份複製到資料庫路徑並重新啟動。`data/backups/` 不納入版本控制。Alpha Vantage 預設關閉；若自備免費 Key，可在 `.env` 設定 `ALPHA_VANTAGE_API_KEY`，並將 `settings.sma10.alpha_vantage_enabled` 設為 `true`。本機以 UTC 自然日限制最多 20 次請求，來源額度重置方式、涵蓋率與更新時間仍以實測為準。
+
+macOS 排程沿用現有每半小時檢查；報表保存在本機，不新增推播。Mac 關機或睡眠時無法保證 08:00 完成，喚醒後會補跑。Yahoo 為非官方資料來源，服務與授權可能變動；離線時只使用保留原始日期的快取。
+
 每次產生 report 也會產生一分鐘 Daily 日記，可從報表上方「Daily 重點日記」開啟。只保留一句結論、最多三個重點與一個下一步；閱讀解讀目標 150～220 字元，上限 300 字元。完整指標、新聞、各市場清單與來源證據留在 report，日記另顯示資料日期。
 
 使用標準 `reports/YYYY/MM/` 產報時，HTML／Markdown 日記主檔放在 `daily/YYYY/MM/`；報表內原有入口自動轉向這一份，保留通往完整 report 與個股卡片的相對連結。頁尾標示版本與解讀時間，開啟的新版分頁會每分鐘及回到前景時更新。產報與解讀共用發布鎖；僅更新擷取時間會保留解讀，實際證據變動才顯示解讀待更新。

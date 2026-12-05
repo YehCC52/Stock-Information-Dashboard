@@ -12,12 +12,11 @@ The report should answer three questions quickly:
 
 Prefer decision clarity over feature count. Do not add a new top-level section unless it replaces, consolidates, or materially improves an existing daily decision.
 
-## Current Status
+## Project and Stack
 
-Updated: 2026-08-10
-
-- Test suite: 392 tests passing.
-- Report output: `reports/YYYY/MM/YYYY-MM-DD.html` plus Markdown and brief text.
+- Python 3.11+; install with `python -m pip install -e '.[dev]'`. The `src/` package uses requests, feedparser, pandas, scipy, yfinance, PyYAML, python-dotenv and Jinja2; persistence uses SQLite and tests use pytest.
+- Static HTML/CSS/JavaScript is rendered with Jinja2. CI uses Python 3.11, Node 22 and Playwright/Chromium for report acceptance; see `.github/workflows/report-validation.yml`.
+- Default output: `reports/YYYY/MM/YYYY-MM-DD.html`, Markdown and brief text; Daily journal entry and JSON are alongside the report, with the canonical Daily HTML/Markdown under `daily/YYYY/MM/` for the standard `reports/` layout. Backtests write under `reports/backtests/`.
 - Markets: `us`, `twse`, `tpex`, and `crypto`; UI groups TWSE/TPEX under Taiwan.
 - Data policy: free sources by default; no paid API dependency.
 - Report cadence: generated snapshots, not intraday real-time data.
@@ -31,7 +30,7 @@ Updated: 2026-08-10
 - Strategy screener: overall, breakout, pullback, squeeze, fundamental, daily unusual activity, and risk-first.
 - Right-side trading score with persisted five-session trend, execution gates, entry/invalidation/2R planning, and signal validation.
 - Auditable technical right-side backtest with repaired OHLCV quality checks, next-session execution, volume and Taiwan locked-limit constraints, market-aware costs, independent portfolios, rolling out-of-sample folds, nearby-parameter sensitivity, profit concentration, universe snapshots, a full trade ledger, and deterministic replay fingerprint.
-- Market-aware MA5/10/20/60/120 plus MA200 for US/crypto and MA240 for Taiwan, relative strength, RSI, ATR, volume, gap, squeeze, breakout-hold, Wyckoff, VPA, Adam Theory scenario, and operator discipline analysis.
+- Market-aware moving averages, relative strength, RSI, ATR, volume, gap, squeeze, breakout-hold, Wyckoff, VPA, Adam Theory scenario, and operator discipline analysis.
 - Earnings, valuation, compact TTM-to-FY1 EPS outlook, Forward EPS, analyst-consensus targets, attributable major-firm targets, estimate revisions, data-quality confidence, trusted news, manual X signals, and macro context.
 - Taiwan whole-market pulse, breadth, industry rotation, monthly revenue, dividends, institutional flow, futures positioning, and listed-market margin maintenance estimate from official/free sources.
 - Portfolio weighting, P&L, concentration, stop-risk, correlation, liquidity, and mixed-currency safeguards.
@@ -40,14 +39,18 @@ Updated: 2026-08-10
 ## Quick Commands
 
 ```powershell
+# Install the project and test dependencies; initialize only if the config is missing
+python -m pip install -e '.[dev]'
+python run_daily.py --init-config
+
 # Full daily report using enabled free providers
 python run_daily.py
 
 # Data-rich report without news or macro fetches
 python run_daily.py --no-news --no-macro
 
-# Fully offline structural/template regeneration
-python run_daily.py --no-news --no-valuation --no-macro --no-taiwan-data
+# Offline report from dated SQLite caches; current-report integrity gates still apply
+python run_daily.py --offline
 
 # Generate a historical date
 python run_daily.py --date 2026-07-17
@@ -68,6 +71,9 @@ python -m pytest tests/test_backtest.py -q
 # Focused report tests
 python -m pytest tests/test_report.py -q
 
+# CI report acceptance: Python tests, offline scenarios and browser checks
+python scripts/check_report_quality.py
+
 # Validate configuration
 python -c "from stock_daily_research.config import load_config; load_config('watchlist.yaml')"
 
@@ -75,7 +81,7 @@ python -c "from stock_daily_research.config import load_config; load_config('wat
 python -m stock_daily_research.api_server
 ```
 
-On Windows, pytest may need an accessible `--basetemp` or an unsandboxed run when the default user temp directory denies access.
+Use `python run_daily.py --help` and `python run_backtest.py --help` for other options. Offline runs need suitable existing cache data and may fail integrity checks. The acceptance script requires Playwright and Chromium; installation and environment setup are in the CI workflow. On Windows, pytest may need an accessible `--basetemp` if the default temp directory denies access.
 
 ## Architecture
 
@@ -83,11 +89,11 @@ On Windows, pytest may need an accessible `--basetemp` or an unsandboxed run whe
 watchlist.yaml
     -> config.py
     -> runner.py
-       -> news.py / valuation.py / macro.py / taiwan_market.py / x_signals.py
+       -> news.py / valuation.py / macro.py / taiwan_market.py / x_signals.py and other providers
        -> frozen dataclasses in models.py
        -> SQLite persistence in storage.py
        -> analysis and view models in report.py
-       -> daily_report.html.j2 / daily_report.md.j2
+       -> daily report and Daily journal templates / publication
 ```
 
 ```text
@@ -109,14 +115,27 @@ run_backtest.py
 | `src/stock_daily_research/report.py` | Pure analysis helpers, scoring, summaries, portfolio logic, render context |
 | `src/stock_daily_research/storage.py` | SQLite schema, migrations, snapshots, research state, history |
 | `src/stock_daily_research/valuation.py` | yfinance normalization and technical metric calculation |
+| `src/stock_daily_research/earnings.py`, `period_contract.py` | Earnings schedules and validation of financial estimate periods |
+| `src/stock_daily_research/market_sessions.py`, `exchange_calendars.py` | Completed sessions, trading calendars and execution-price integrity |
+| `src/stock_daily_research/data_quality.py` | Data-quality checks and confidence |
+| `src/stock_daily_research/daily_journal.py`, `publication.py` | Daily journal, evidence fingerprints and publication locking |
 | `src/stock_daily_research/backtest_data.py` | Repaired adjusted OHLCV, quality diagnostics, SQLite coverage cache, offline fallback |
 | `src/stock_daily_research/backtest.py` | Point-in-time signals, executable fills, portfolio replay, performance and robustness metrics |
 | `src/stock_daily_research/backtest_runner.py` | Backtest orchestration, universe snapshots, fingerprints, deterministic replay, persistence |
 | `src/stock_daily_research/backtest_report.py` | Separate HTML/Markdown/JSON artifacts with compact robustness evidence |
-| `src/stock_daily_research/taiwan_market.py` | Official Taiwan market disclosures |
+| `src/stock_daily_research/taiwan_market.py`, `taifex.py`, `us_margin.py` | Taiwan disclosures, futures positioning and FINRA margin data |
+| `src/stock_daily_research/kraken.py` | Public crypto daily-price fallback |
 | `src/stock_daily_research/templates/daily_report.html.j2` | Static UI, responsive CSS, and local-only interactivity |
-| `src/stock_daily_research/api_server.py` | Local research-state save endpoint on `127.0.0.1:8765` |
+| `src/stock_daily_research/api_server.py`, `local_auth.py` | Local research-state API on `127.0.0.1:8765` and token handling |
+| `scripts/run_daily_resilient.py`, `scripts/check_report_quality.py` | Scheduled/retry orchestration and report acceptance |
 | `tests/` | Unit and integration coverage |
+
+## Development Conventions
+
+- Follow existing Python style: four-space indentation, `snake_case` modules/functions/variables, `PascalCase` classes, `UPPER_SNAKE_CASE` constants and `test_*.py` / `test_*` tests. Add type hints consistent with nearby code and use the existing frozen dataclasses for domain data where appropriate.
+- Keep business calculations in Python and render prepared values in Jinja; keep browser code focused on local interaction. Use Traditional Chinese for user-facing text and retain established market terms.
+- Keep secrets in local environment/configuration; do not commit `.env`, tokens, credentials, generated reports, databases or logs. Avoid overwriting existing research state or user changes.
+- No formatter or linter is configured in `pyproject.toml`; follow the surrounding file rather than introducing an unrelated formatting change.
 
 ## State and Persistence
 
@@ -131,6 +150,7 @@ YAML defaults -> SQLite overrides -> localStorage session drafts -> export/impor
 - SQLite stores research state, valuation/history snapshots, reviews, daily trades/report runs, backtest OHLCV coverage, backtest runs, tested-universe snapshots, and simulated trades.
 - localStorage is a session editing layer; preserve intentional empty values.
 - Reports are organized by year and month through `report_output_dir()`.
+- Daily review publication shares the report lock and requires the fingerprint of the report actually read; changed evidence invalidates the old review. See `docs/daily-journal-review.md`.
 
 ## Market and Asset Rules
 
@@ -141,6 +161,8 @@ YAML defaults -> SQLite overrides -> localStorage session drafts -> export/impor
 - Missing dimensions are unavailable, not zero. Reweight composite scores across available dimensions.
 - Do not label daily data as real-time, smart monitoring, Level 2, or intraday alerts.
 - Mixed currencies must not be summed without a valid FX conversion.
+- Use completed market sessions and verified calendars for price dates. If execution-price integrity fails, suppress actionable prices and position sizing rather than presenting stale or incomplete prices as usable.
+- Keep estimates tied to their source and financial period; unknown periods are unavailable. Do not equate NTM with a specific fiscal year or compare revisions from different periods.
 
 ## Decision-Engine Rules
 
@@ -203,6 +225,8 @@ Scale tests with the change:
 | Storage/schema/state | `tests/test_storage.py`, `tests/test_api_server.py`, migration coverage |
 | Runner/provider | provider unit tests plus `tests/test_runner.py` |
 | Trading workflow | `tests/test_trading_workflow.py` |
+| Earnings/periods or execution integrity | relevant `test_earnings*`, `test_period*`, `test_execution_data_integrity.py` and acceptance cases |
+| Daily journal/publication | `tests/test_daily_journal.py` and relevant report acceptance checks |
 
 Before declaring a user-facing report change complete:
 
@@ -211,6 +235,8 @@ Before declaring a user-facing report change complete:
 3. Generate a real report with the required data enabled.
 4. Verify US/Taiwan/crypto isolation.
 5. Check desktop, mobile, empty states, expand/collapse, and browser console.
+
+For the reproducible CI acceptance workflow and its dependencies, see `docs/report-validation.md` and `.github/workflows/report-validation.yml`. Use independent expected values for new data integrity cases.
 
 ## Project Skills
 
@@ -225,12 +251,15 @@ Use the narrowest applicable skill:
 | `stock-news-curator` | Trusted news collection, relevance, deduplication, classification, ranking |
 | `stock-valuation-calendar` | Valuation, technical snapshots, earnings capability, cache/fallback behavior |
 | `stock-x-signal-curator` | Manual or official-API X signals without unsafe scraping |
+| `stock-report-acceptance` | Cross-day replay, independent expected values, and browser report acceptance |
+| `stock-daily-review` | Read verified reports and publish concise Daily reviews tied to the original fingerprint |
+| `stock-research-state` | Research-state, trade-journal, JSON and local Save API persistence integrity |
 
 ## Known Boundaries
 
 - Backtests persist the exact current-watchlist universe for auditability, but still retain selection and survivorship bias because historical constituents and delisted symbols are not reconstructed.
 - Historical strategy replay is technical-only until reliable free point-in-time fundamentals, estimates, and event histories are available.
-- The seven new strategy categories are current-day rankings; they do not yet have separate persisted performance histories.
+- Strategy categories are current-day rankings; they do not yet have separate persisted performance histories.
 - The report is static and generated on demand. It is not a broker terminal.
 - No Level 2, options flow, broker order routing, or guaranteed real-time alerts without an appropriate licensed source.
 - Avoid building a generic AI chat surface until a concrete daily workflow justifies it.

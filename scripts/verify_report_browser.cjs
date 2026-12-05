@@ -86,6 +86,27 @@ async function verifyPeriodSafety(page, expected) {
   }
 }
 
+async function verifySma10(page, testCase) {
+  const group = page.locator('[data-sma10-us]');
+  assert.equal(await group.isVisible(), true, '10MA monitor must be visible in US');
+  assert.equal(await group.locator('[data-sma10-priority]').count(), testCase.priority_count);
+  assert.equal(await group.locator('[data-sma10-symbol]').count(), testCase.monitor_count);
+  const priority = group.locator('details').nth(0);
+  const reduction = group.locator('details').nth(1);
+  if (!(await priority.evaluate(el => el.open))) await priority.locator('summary').click();
+  if (!(await reduction.evaluate(el => el.open))) await reduction.locator('summary').click();
+  assert.ok((await priority.innerText()).includes('10MA 不參與加碼判斷'));
+  const googl = clean(await group.locator('[data-sma10-symbol="GOOGL"]').innerText());
+  for (const expected of ['收盤 98.00', '10MA 100.00', '乖離 -2.00%', '接近 10MA', '連續兩個交易日收盤跌破', '雙來源已核對']) {
+    assert.ok(googl.includes(expected), `GOOGL 10MA evidence missing: ${expected}`);
+  }
+  assert.equal(await group.locator('[data-sma10-priority="GOOGL"]').isVisible(), true,
+    'entry and reduction references must coexist');
+  const tsla = clean(await group.locator('[data-sma10-symbol="TSLA"]').innerText());
+  assert.ok(tsla.includes('來源衝突'));
+  assert.ok(!tsla.includes('10MA 100.00'), 'unverified 10MA must not be shown as actionable');
+}
+
 (async () => {
   const browser = await playwright.chromium.launch(launch);
   let checks = 0;
@@ -93,6 +114,7 @@ async function verifyPeriodSafety(page, expected) {
     const page = await browser.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
     // Static reports must work without a network or a local save server.
     await page.route(/^https?:/, route => route.abort());
     let savedPayload;
@@ -196,6 +218,39 @@ async function verifyPeriodSafety(page, expected) {
         }
       }
     }
+    const sma10 = manifest.sma10_case;
+    assert.ok(sma10, 'rebuild acceptance fixtures: 10MA safety case is required');
+    await page.clock.setFixedTime(new Date(sma10.at));
+    await page.emulateMedia({media:'screen'});
+    await page.goto(pathToFileURL(sma10.html).href);
+    for (const width of widths) {
+      await page.setViewportSize({width, height:1000});
+      await page.locator('[data-market-tab="us"]').click();
+      await verifySma10(page, sma10);
+      for (const market of ['taiwan', 'crypto']) {
+        await page.locator(`[data-market-tab="${market}"]`).click();
+        assert.equal(await page.locator('[data-sma10-us]').isVisible(), false,
+          `10MA monitor must not leak into ${market}`);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false,
+          `10MA fixture overflow ${width}/${market}`);
+      }
+      await page.locator('[data-market-tab="us"]').click();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false,
+        `10MA fixture overflow ${width}/us`);
+    }
+    if (process.argv.includes('--prove-oracle')) {
+      const row = page.locator('[data-sma10-symbol="GOOGL"]');
+      await row.evaluate(el => { el.innerHTML = el.innerHTML.replace('收盤 98.00', '收盤 99.00'); });
+      await assert.rejects(() => verifySma10(page, sma10), assert.AssertionError,
+        'browser oracle missed deliberate 10MA price corruption');
+      await page.goto(pathToFileURL(sma10.html).href);
+      await page.locator('[data-market-tab="us"]').click();
+    }
+    await page.clock.setFixedTime(new Date('2026-12-05T00:00:01+08:00'));
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    assert.equal(await page.locator('[data-sma10-us]').isVisible(), false,
+      'expired 10MA references must be hidden');
+    console.log('PASS 10MA: separate entry/reduction, exact evidence, market isolation, three widths and expiry');
     // The open file must become read-only for plans across a new close,
     // including when the Mac has just woken and the scheduler is still fetching.
     const early = manifest.cases.find(value => value.id === 'early-login-before-us-close');

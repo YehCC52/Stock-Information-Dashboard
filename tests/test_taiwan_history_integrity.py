@@ -63,7 +63,10 @@ def test_sparse_official_rows_do_not_masquerade_as_rsi_sessions(market, symbol):
     assert bad.valuation.metrics["chart_dates_60"][0] == "2026-10-27"
 
 
-def test_completed_calendar_suffix_never_invents_unknown_years_or_holiday_bars():
+def test_completed_calendar_suffix_never_invents_unknown_years_or_holiday_bars(monkeypatch):
+    # Exercise an unknown year even when the user's official 2027 cache exists.
+    import stock_daily_research.market_sessions as sessions
+    monkeypatch.setattr(sessions, "cached_exchange_year", lambda *_args: None)
     assert _contiguous_taiwan_dates([date(2027, 1, 4)], "tpex") == []
     assert _contiguous_taiwan_dates([date(2026, 10, 22), date(2026, 10, 23), date(2026, 10, 26), date(2026, 10, 27)], "twse") == [date(2026, 10, 22), date(2026, 10, 27)]
 

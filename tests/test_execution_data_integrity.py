@@ -119,7 +119,11 @@ def test_historical_report_uses_its_own_knowledge_window():
     assert execution_price_integrity(context, item)["passed"] is True
 
 
-def test_calendar_unknown_is_unavailable_not_ready():
+def test_calendar_unknown_is_unavailable_not_ready(monkeypatch):
+    # The user's verified 2027 cache can legitimately exist. This case must
+    # control the unknown-calendar condition instead of depending on local files.
+    import stock_daily_research.market_sessions as sessions
+    monkeypatch.setattr(sessions, "cached_exchange_year", lambda *_args: None)
     item = candidate(market="twse", price_day="2027-01-04")
     context = report(item, at=datetime.fromisoformat("2027-01-04T15:00:00+08:00"))
     guard = execution_price_integrity(context, item)

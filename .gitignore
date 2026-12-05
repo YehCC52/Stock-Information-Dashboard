@@ -223,10 +223,12 @@ __marimo__/
 .claude/
 .codex/
 data/*.sqlite3
+data/backups/
 data/macro_events_cache.json
 data/exchange_calendars/
 reports/
 daily/
+output/sma10-live-report/
 data/yfinance_cache/
 
 # Personal research & portfolio data (do not commit)

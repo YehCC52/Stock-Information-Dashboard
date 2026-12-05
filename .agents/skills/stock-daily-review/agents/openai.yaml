@@ -1,0 +1,4 @@
+interface:
+  display_name: "Daily 日記解讀"
+  short_description: "閱讀驗證後的當日報表，撰寫短版重點並依原始指紋發布解讀"
+  default_prompt: "使用 $stock-daily-review 閱讀今天的完整報表，驗證後更新 Daily 解讀。"

@@ -1,5 +1,13 @@
 settings:
   report_timezone: Asia/Taipei
+  sma10:
+    enabled: true
+    symbols: [MU, NVDA, TSM, GOOGL, MRVL, AVGO, PLTR, SPCX, AMD, MSTR, AAOI, LITE, COHR, CRWD, TSLA]
+    priority_symbols: [GOOGL, CRWD, PLTR, TSLA, SPCX]
+    near_pct: 2.0
+    tolerance_usd: 0.01
+    history_sessions: 60
+    alpha_vantage_enabled: false
   news:
     lookback_days: 3
     max_articles_per_ticker: 8
@@ -983,3 +991,19 @@ tickers:
       - cointelegraph.com
       - theblock.co
     trusted_x_accounts: []
+
+  - symbol: AAOI
+    company_name: Applied Optoelectronics, Inc.
+    market: us
+    currency: USD
+    aliases: [Applied Optoelectronics]
+    position:
+      status: watchlist
+
+  - symbol: LITE
+    company_name: Lumentum Holdings Inc.
+    market: us
+    currency: USD
+    aliases: [Lumentum]
+    position:
+      status: watchlist

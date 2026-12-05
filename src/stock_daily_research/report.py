@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import csv
+import io
+import json
 import os
 import re
 import tempfile
@@ -17,7 +20,7 @@ from .models import TradeFill, TradeJournalEntry
 from .models import DailyReport, MARKET_LABELS, MarketContext, NewsArticle, PositionConfig, PortfolioSettings, PostEarningsReview, PremarketMove, TickerHistoryPoint, TickerReport, TickerResearchState
 from .news import EVENT_LABELS, normalize_title
 from .earnings import schedule_priority, report_earnings_date, schedule_has_passed
-from .market_sessions import execution_price_integrity, next_session_close
+from .market_sessions import execution_price_integrity, latest_completed_session_day, next_session_close
 from .valuation import format_metric_value
 from .period_contract import (
     validated_report, validated_ticker, sanitize_period_metrics, metric_period, PERIOD_REQUIREMENTS, NASDAQ_REPORTED_PERIODS,
@@ -211,12 +214,87 @@ def render_markdown_report(report: DailyReport, template_dir: str | Path | None 
     template = env.get_template("daily_report.md.j2")
     return template.render(
         report=report,
+        sma10_view=sma10_monitor_view(report),
+        sma10_priority=sma10_priority_view(report),
         metric_labels=METRIC_LABELS,
         taiwan_market=taiwan_market_pulse_view(report),
         taiwan_margin=taiwan_margin_maintenance_view(report),
         us_margin=us_margin_view(report),
         taiwan_chips=taiwan_chip_view(report),
     )
+
+
+def sma10_priority_view(report: DailyReport) -> list[dict[str, object]]:
+    """Rank the selected US tickers using the existing entry rules only."""
+    monitor = report.sma10_monitor
+    if not monitor:
+        return []
+    symbols = monitor.get("priority_symbols", [])
+    if not isinstance(symbols, (list, tuple)):
+        return []
+    items = {item.ticker.symbol: item for item in report.ticker_reports if item.ticker.market == "us"}
+    benchmarks = report.market_context.benchmark_returns if report.market_context else {}
+    rows: list[dict[str, object]] = []
+    for symbol in symbols:
+        item = items.get(str(symbol))
+        if item is None:
+            rows.append({"symbol": str(symbol), "score": None, "status": "資料不足", "failed_gates": []})
+            continue
+        score = right_side_score(item, benchmarks)
+        plan = right_side_execution_plan(report, item)
+        failed = [zh_text(str(gate.get("detail") or gate.get("label") or ""))
+                  for gate in (plan or {}).get("gates", [])
+                  if gate.get("required") and not gate.get("passed")]
+        rows.append({"symbol": item.ticker.symbol,
+                     "score": score.get("score") if score else None,
+                     "status": zh_text(str(plan.get("status_label", "資料不足"))) if plan else "資料不足",
+                     "failed_gates": failed[:2]})
+    return sorted(rows, key=lambda row: (row["score"] is None,
+                                       -int(row["score"]) if row["score"] is not None else 0,
+                                       str(row["symbol"])))
+
+
+def sma10_monitor_view(report: DailyReport) -> dict[str, object]:
+    monitor = report.sma10_monitor
+    if not monitor:
+        return {}
+    labels = {
+        "VERIFIED": "雙來源已核對", "SINGLE_SOURCE": "單一來源",
+        "STALE_DATA": "行情過期", "SOURCE_CONFLICT": "來源衝突",
+        "IDENTITY_UNVERIFIED": "證券身分未確認", "INSUFFICIENT_HISTORY": "歷史資料不足",
+        "CORPORATE_ACTION_UNRESOLVED": "拆股資料待確認", "FETCH_FAILED": "行情取得失敗",
+        "CALENDAR_UNAVAILABLE": "交易日曆未確認",
+    }
+    tickers = {item.ticker.symbol: item.ticker for item in report.ticker_reports}
+    zone = ZoneInfo(report.settings.report_timezone if report.settings else "Asia/Taipei")
+    observed = report.generated_at if report.generated_at.tzinfo else report.generated_at.replace(tzinfo=timezone.utc)
+    cutoff = datetime.combine(report.report_date + timedelta(days=1), datetime.min.time(), zone) - timedelta(microseconds=1)
+    expected = latest_completed_session_day("us", min(observed, cutoff))
+    stale_monitor = expected is None or monitor.get("target_date") != expected.isoformat()
+    rows = []
+    for value in monitor.get("rows", []):
+        row = dict(value)
+        if stale_monitor:
+            row.update(quality="STALE_DATA", reason="10MA 資料日與最新完整交易日不一致")
+        elif row.get("quality") == "VERIFIED" and row.get("as_of_date") != expected.isoformat():
+            row.update(quality="STALE_DATA", reason="此股票的收盤日期與目標交易日不一致")
+        if row.get("quality") != "VERIFIED":
+            row.update(signal="SIGNAL_UNAVAILABLE", near_ma=False, is_new_event=False)
+            for key in ("sma10", "previous_sma10", "deviation_pct", "sma_direction", "next_flat_close"):
+                row.pop(key, None)
+        ticker = tickers.get(str(row.get("symbol", "")))
+        row["quality_label"] = labels.get(str(row.get("quality", "")), "資料未確認")
+        row["position_status"] = ticker.position.status if ticker else "watchlist"
+        rows.append(row)
+    run_labels = {"SUCCESS": "完整", "REUSED": "沿用有效交易日", "DEGRADED": "部分資料不足", "FAILED": "資料取得失敗"}
+    verified_count = sum(row.get("quality") == "VERIFIED" for row in rows)
+    status = "FAILED" if stale_monitor else str(monitor.get("status", ""))
+    requested_count = int(monitor.get("requested_count", len(rows)) or 0)
+    if status in {"SUCCESS", "REUSED"} and (not requested_count or verified_count != requested_count):
+        status = "DEGRADED" if any(row.get("as_of_date") == monitor.get("target_date") and row.get("close") for row in rows) else "FAILED"
+    return {**monitor, "rows": rows, "status": status, "verified_count": verified_count,
+            "status_label": run_labels.get(status, "資料未確認"),
+            "risk_count": sum(row.get("signal") in {"REDUCE_CANDIDATE", "RISK_CONTROL"} for row in rows)}
 
 
 def render_html_report(
@@ -336,6 +414,8 @@ def render_html_report(
         hero=morning_briefing_cards(report),
         daily_summary=daily_summary(report),
         strategy_screener=strategy_screener(report),
+        sma10_priority=sma10_priority_view(report),
+        sma10_view=sma10_monitor_view(report),
         right_side_validation=right_side_signal_validation(report),
         trade_journal=trade_journal_summary(report),
         morning_actions=morning_actions(report),
@@ -430,6 +510,20 @@ def _write_report_locked(report: DailyReport, output_dir: str | Path, local_api_
         ),
         brief_path: portfolio_brief(report),
     }
+    if report.sma10_monitor:
+        monitor_export = sma10_monitor_view(report)
+        monitor_export["priority_right_side"] = sma10_priority_view(report)
+        rendered[output_path / f"{report.report_date.isoformat()}-sma10.json"] = json.dumps(
+            monitor_export, ensure_ascii=False, indent=2, default=str, allow_nan=False
+        ) + "\n"
+        fields = ("symbol", "target_date", "as_of_date", "close", "sma10", "deviation_pct",
+                  "sma_direction", "consecutive_below_days", "streak_is_exact", "near_ma",
+                  "signal", "quality", "reason", "price_basis", "is_new_event", "event_on_target_date")
+        stream = io.StringIO(newline="")
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(monitor_export.get("rows", []))
+        rendered[output_path / f"{report.report_date.isoformat()}-sma10.csv"] = stream.getvalue()
     audit = audit_dashboard(report, rendered[html_path])
     daily = prepare_daily_journal(
         report, rendered[markdown_path],

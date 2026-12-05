@@ -1,0 +1,4 @@
+interface:
+  display_name: "研究狀態保存"
+  short_description: "維護筆記、計畫與交易紀錄的保存，防止空值及並行儲存覆寫"
+  default_prompt: "使用 $stock-research-state 檢查研究資料從瀏覽器到 SQLite 的保存與還原流程。"

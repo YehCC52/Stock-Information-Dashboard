@@ -10,6 +10,23 @@ Generated: {{ report.generated_at|twn_datetime }}
 {% endfor %}
 {% endif %}
 
+{% if sma10_view %}
+## 美股 10MA 減碼參考
+
+- 目標交易日：{{ sma10_view.target_date or '待確認' }}；已核對 {{ sma10_view.verified_count }}/{{ sma10_view.requested_count }} 檔。
+- 10MA 僅供持倉風險觀察，不作為加碼條件，也不代表必須交易。
+{% for row in sma10_view.rows %}
+- {{ row.symbol }}：{{ row.reason }}；{{ row.quality_label }}{% if row.get('sma10') is not none %}；收盤 {{ '%.2f'|format(row.close) }}、10MA {{ '%.2f'|format(row.sma10) }}、乖離 {{ '%+.2f'|format(row.deviation_pct) }}%{% endif %}。
+{% endfor %}
+
+### 五檔優先：既有右側加碼分析
+
+{% for row in sma10_priority %}
+- {{ row.symbol }}：右側評分 {{ row.score if row.score is not none else '資料不足' }}；{{ row.status }}。
+{% endfor %}
+
+{% endif %}
+
 {% if taiwan_market.visible %}
 ## 台股市場脈動
 

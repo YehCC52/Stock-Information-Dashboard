@@ -1,0 +1,4 @@
+interface:
+  display_name: "報表回歸驗收"
+  short_description: "驗證跨日快取、EPS 期間與操作限制，核對三市場瀏覽器產物"
+  default_prompt: "使用 $stock-report-acceptance 檢查本次變更所需的報表驗收並定位失敗原因。"

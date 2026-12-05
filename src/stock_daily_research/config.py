@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import re
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from .models import (
     PortfolioSettings,
     PositionConfig,
     ResearchDefaults,
+    Sma10Settings,
     TickerConfig,
     TelegramSettings,
     TrustedXAccount,
@@ -48,13 +51,64 @@ def load_config(path: str | Path) -> AppConfig:
         macro=_load_macro_settings(settings_data.get("macro", {})),
         notifications=_load_notification_settings(settings_data.get("notifications", {})),
         portfolio=_load_portfolio_settings(settings_data.get("portfolio", {})),
+        sma10=_load_sma10_settings(settings_data.get("sma10", {})),
     )
 
     tickers = [_load_ticker(index, item) for index, item in enumerate(data.get("tickers", []))]
     if not tickers:
         raise ValueError(f"No tickers configured in {config_path}")
 
+    if settings.sma10.enabled:
+        by_symbol = {ticker.symbol: ticker for ticker in tickers}
+        if len(by_symbol) != len(tickers):
+            raise ValueError("sma10 requires unique ticker symbols")
+        if not settings.sma10.symbols:
+            raise ValueError("sma10.symbols must not be empty when enabled")
+        for symbol in settings.sma10.symbols:
+            ticker = by_symbol.get(symbol)
+            if ticker is None or ticker.market != "us" or ticker.currency != "USD":
+                raise ValueError(f"sma10 symbol {symbol!r} must be a configured USD US ticker")
+        if not set(settings.sma10.priority_symbols).issubset(settings.sma10.symbols):
+            raise ValueError("sma10.priority_symbols must be a subset of sma10.symbols")
+
     return AppConfig(settings=settings, tickers=tickers)
+
+
+def _load_sma10_settings(data: dict[str, Any] | None) -> Sma10Settings:
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("sma10 must be a mapping")
+    def symbols(key: str) -> tuple[str, ...]:
+        raw = data.get(key, [])
+        if not isinstance(raw, list):
+            raise ValueError(f"sma10.{key} must be a list")
+        values = tuple(str(value).strip().upper() for value in raw)
+        if (any(not re.fullmatch(r"[A-Z][A-Z0-9.\-]*", value) for value in values)
+                or len(set(values)) != len(values)):
+            raise ValueError(f"sma10.{key} must contain unique nonempty symbols")
+        return values
+    try:
+        near_pct = float(data.get("near_pct", 2.0))
+        tolerance = float(data.get("tolerance_usd", 0.01))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sma10 thresholds must be numeric") from exc
+    if not math.isfinite(near_pct) or not 0 < near_pct <= 100:
+        raise ValueError("sma10.near_pct must be greater than 0 and at most 100")
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("sma10.tolerance_usd must be nonnegative")
+    sessions = _positive_int(data.get("history_sessions", 60), "sma10.history_sessions")
+    if sessions < 12:
+        raise ValueError("sma10.history_sessions must be at least 12")
+    return Sma10Settings(
+        enabled=bool(data.get("enabled", False)),
+        symbols=symbols("symbols"),
+        priority_symbols=symbols("priority_symbols"),
+        near_pct=near_pct,
+        tolerance_usd=tolerance,
+        history_sessions=sessions,
+        alpha_vantage_enabled=bool(data.get("alpha_vantage_enabled", False)),
+    )
 
 
 def _load_news_settings(data: dict[str, Any]) -> NewsSettings:

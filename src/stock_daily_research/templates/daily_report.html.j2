@@ -436,6 +436,13 @@
       margin-bottom: 8px;
     }
     .strategy-screener-title h2 { margin: 0; }
+    .sma10-group { margin-top: 14px; border-top: 1px solid var(--border-soft); padding-top: 10px; }
+    .sma10-group[hidden] { display: none !important; }
+    .sma10-group summary { cursor: pointer; font-weight: 700; }
+    .sma10-list { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 5px; }
+    .sma10-row { display: grid; grid-template-columns: 82px minmax(0, 1fr) minmax(0, 1.3fr); gap: 8px; padding: 7px 8px; background: var(--surface-alt); border-radius: 5px; overflow-wrap: anywhere; }
+    .sma10-meta { color: var(--muted); font-size: 12px; }
+    @media (max-width: 760px) { .sma10-row { grid-template-columns: 1fr; gap: 2px; } }
     .strategy-screener-basis {
       display: block;
       margin-top: 3px;
@@ -4249,6 +4256,46 @@
         <p class="strategy-empty"{% if strategy.rows %} hidden{% endif %}>目前市場沒有符合這項條件的標的。</p>
       </div>
       {% endfor %}
+      {% if sma10_view %}
+      <div class="sma10-group" data-sma10-us>
+        <details>
+          <summary>五檔優先：既有右側加碼分析</summary>
+          <p class="sma10-meta">沿用既有右側評分與進場風控；10MA 不參與加碼判斷。評分僅供研究參考。</p>
+          <ol class="sma10-list">
+            {% for row in sma10_priority %}
+            <li class="sma10-row" data-sma10-priority="{{ row.symbol }}">
+              <a href="#ticker-{{ row.symbol|lower }}">{{ row.symbol }}</a>
+              <span>右側評分：{{ row.score if row.score is not none else '資料不足' }}</span>
+              <span>{{ row.status|zh_text }}{% if row.failed_gates %} · {{ row.failed_gates|join('；')|zh_text }}{% endif %}</span>
+            </li>
+            {% endfor %}
+          </ol>
+        </details>
+        <details>
+          <summary>10MA 減碼參考 · {{ sma10_view.status_label }} · 風險觀察 {{ sma10_view.risk_count }} 檔 · 已核對 {{ sma10_view.verified_count }}/{{ sma10_view.requested_count }}{% if sma10_view.get('history_covered_count') is not none %} · 60日覆蓋 {{ sma10_view.history_covered_count }}/{{ sma10_view.requested_count }}{% endif %}</summary>
+          <p class="sma10-meta">目標美股交易日：{{ sma10_view.target_date or '待確認' }}。僅供持倉風險觀察，不是加碼條件或自動交易指示。{% if sma10_view.get('stability') %}{% if sma10_view.stability.get('historical_unavailable') %} 歷史回放不推定當時的五日驗證狀態。{% else %} 最近五個交易日完整驗證 {{ sma10_view.stability.passed_sessions }}/5。{% endif %}{% endif %}</p>
+          <ul class="sma10-list">
+            {% for row in sma10_view.rows %}
+            <li class="sma10-row" data-sma10-symbol="{{ row.symbol }}">
+              <a href="#ticker-{{ row.symbol|lower }}">{{ row.symbol }}</a>
+              <span>
+                {% if row.get('close') is not none %}收盤 {{ '%.2f'|format(row.close) }}（{{ row.get('as_of_date', '日期待確認') }}）{% else %}收盤資料不足{% endif %}
+                {% if row.get('sma10') is not none %} · 10MA {{ '%.2f'|format(row.sma10) }} · 乖離 {{ '%+.2f'|format(row.deviation_pct) }}%{% endif %}
+                {% if row.get('near_ma') %} · 接近 10MA{% endif %}
+              </span>
+              <span>{{ row.reason }} · {{ row.quality_label }}{% if row.position_status != 'holding' %} · 持倉待確認{% endif %}
+                {% if row.get('sources') %}<br><span class="sma10-meta">來源：{% for source in row.sources %}{{ source.source }}（{{ source.as_of_date }}）{% if not loop.last %}、{% endif %}{% endfor %}</span>{% endif %}
+              </span>
+            </li>
+            {% endfor %}
+          </ul>
+          <p class="sma10-meta">個股資料保留實際來源、價格口徑及日期；兩個來源未核對時不產生 10MA 減碼參考。
+            <a href="{{ report.report_date.isoformat() }}-sma10.json">資料品質 JSON</a> ·
+            <a href="{{ report.report_date.isoformat() }}-sma10.csv">下載 CSV</a>
+          </p>
+        </details>
+      </div>
+      {% endif %}
     </section>
     {% if portfolio_risk and (portfolio_risk.currencies or portfolio_risk.missing_stops or portfolio_risk.liquidity_alerts) %}
     {% set heat = portfolio_risk.consolidated %}
@@ -9138,6 +9185,16 @@
         activeMarket = (event.detail || {}).market || "us";
         panels.forEach(syncRows);
       });
+    })();
+    // The US-only 10MA reference follows the shared market selector.
+    (function () {
+      var groups = Array.prototype.slice.call(document.querySelectorAll("[data-sma10-us]"));
+      if (!groups.length) return;
+      function activate(market) { groups.forEach(function (node) { node.hidden = market !== "us"; }); }
+      var saved = "us";
+      try { saved = localStorage.getItem("stock-daily-market-tab") || "us"; } catch (e) {}
+      activate(saved);
+      document.addEventListener("stock-daily:market", function (event) { activate((event.detail || {}).market || "us"); });
     })();
     // Sector map follows the single market switcher at the top of the page.
     (function () {

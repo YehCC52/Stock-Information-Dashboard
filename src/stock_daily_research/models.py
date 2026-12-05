@@ -239,6 +239,17 @@ class NotificationSettings:
 
 
 @dataclass(frozen=True)
+class Sma10Settings:
+    enabled: bool = False
+    symbols: tuple[str, ...] = ()
+    priority_symbols: tuple[str, ...] = ()
+    near_pct: float = 2.0
+    tolerance_usd: float = 0.01
+    history_sessions: int = 60
+    alpha_vantage_enabled: bool = False
+
+
+@dataclass(frozen=True)
 class AppSettings:
     report_timezone: str = "Asia/Taipei"
     news: NewsSettings = field(default_factory=NewsSettings)
@@ -248,6 +259,7 @@ class AppSettings:
     macro: MacroSettings = field(default_factory=MacroSettings)
     notifications: NotificationSettings = field(default_factory=NotificationSettings)
     portfolio: PortfolioSettings = field(default_factory=PortfolioSettings)
+    sma10: Sma10Settings = field(default_factory=Sma10Settings)
 
 
 @dataclass(frozen=True)
@@ -670,6 +682,7 @@ class DailyReport:
     history_overview: dict[str, Any] = field(default_factory=dict)
     settings: "AppSettings | None" = None
     us_margin: USMarginSnapshot | None = None
+    sma10_monitor: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
