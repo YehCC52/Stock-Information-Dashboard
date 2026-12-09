@@ -118,6 +118,7 @@ run_backtest.py
 | `src/stock_daily_research/earnings.py`, `period_contract.py` | Earnings schedules and validation of financial estimate periods |
 | `src/stock_daily_research/market_sessions.py`, `exchange_calendars.py` | Completed sessions, trading calendars and execution-price integrity |
 | `src/stock_daily_research/data_quality.py` | Data-quality checks and confidence |
+| `src/stock_daily_research/sma10.py`, `sma10_provider.py` | US 10MA holding-risk reference, dual-source validation, and dated observations |
 | `src/stock_daily_research/daily_journal.py`, `publication.py` | Daily journal, evidence fingerprints and publication locking |
 | `src/stock_daily_research/backtest_data.py` | Repaired adjusted OHLCV, quality diagnostics, SQLite coverage cache, offline fallback |
 | `src/stock_daily_research/backtest.py` | Point-in-time signals, executable fills, portfolio replay, performance and robustness metrics |
@@ -174,6 +175,8 @@ The five-dimension diagnostic and strategy screener live in `report.py`.
 - Penalize unstable or negative EPS before rewarding large projected EPS growth.
 - Do not let a missing fundamental dimension punish ETFs or crypto.
 - A strategy match is a candidate for review, not a buy/sell instruction.
+- Use US 10MA and its 2% proximity flag only for holding-risk review. Keep them out of right-side entry scores, ranking, and execution gates. Reuse the existing breakout and pullback checks in the priority summary.
+- Confirm the completed session, instrument, price basis, and both sources' below-MA streak before emitting a 10MA reduction reference. Keep the 60-close coverage check independent of the signal lookback.
 - Persist a signal before evaluating future performance. Never use future data when generating a historical signal.
 - Historical backtest signals may use only rows through the signal close; fills occur no earlier than the next session open.
 - If stop and target are both inside one daily bar, resolve the stop first.
@@ -225,6 +228,7 @@ Scale tests with the change:
 | Storage/schema/state | `tests/test_storage.py`, `tests/test_api_server.py`, migration coverage |
 | Runner/provider | provider unit tests plus `tests/test_runner.py` |
 | Trading workflow | `tests/test_trading_workflow.py` |
+| US 10MA | `tests/test_sma10.py` and browser coverage for entry/risk separation, market tabs, and expiry |
 | Earnings/periods or execution integrity | relevant `test_earnings*`, `test_period*`, `test_execution_data_integrity.py` and acceptance cases |
 | Daily journal/publication | `tests/test_daily_journal.py` and relevant report acceptance checks |
 

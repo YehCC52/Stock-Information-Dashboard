@@ -234,13 +234,19 @@ def _evidence_fingerprint(report: DailyReport) -> str:
 
 def prepare_daily_journal(report: DailyReport, source_markdown: str, review_path: Path,
                           *, source_html: str, source_brief: str,
-                          available: bool = True, report_audit: dict | None = None) -> dict[str, object]:
+                          available: bool = True, report_audit: dict | None = None,
+                          sma10_artifacts: dict[Path, str] | None = None) -> dict[str, object]:
     context = build_daily_journal(report)
     context["evidence_fingerprint"] = _evidence_fingerprint(report)
     context["status"] = "available" if available else "unavailable"
     context["source_markdown_sha256"] = hashlib.sha256(source_markdown.encode()).hexdigest()
     context["source_html_sha256"] = hashlib.sha256(source_html.encode()).hexdigest()
     context["source_brief_sha256"] = hashlib.sha256(source_brief.encode()).hexdigest()
+    if sma10_artifacts:
+        context["sma10_sha256"] = {
+            path.suffix: hashlib.sha256(content.encode()).hexdigest()
+            for path, content in sma10_artifacts.items()
+        }
     if report_audit is not None:
         context["report_audit"] = report_audit
     context["fingerprint"] = _fingerprint(context)
@@ -377,9 +383,15 @@ def validate_daily_artifacts(directory: Path, report_date: date) -> dict[str, ob
 
 
 def _sources_match(directory: Path, stem: str, context: dict[str, object]) -> bool:
-    return all(context.get(f"source_{label}_sha256") == hashlib.sha256(
+    main_report_matches = all(context.get(f"source_{label}_sha256") == hashlib.sha256(
         (directory / f"{stem}{suffix}").read_bytes()).hexdigest()
         for label, suffix in (("markdown", ".md"), ("html", ".html"), ("brief", "-brief.txt")))
+    if not main_report_matches or "sma10_sha256" not in context:
+        return main_report_matches
+    return context["sma10_sha256"] == {
+        suffix: hashlib.sha256((directory / f"{stem}-sma10{suffix}").read_bytes()).hexdigest()
+        for suffix in (".json", ".csv")
+    }
 
 
 def publish_daily_review(directory: Path, report_date: date, review_text: str, expected_fingerprint: str) -> None:

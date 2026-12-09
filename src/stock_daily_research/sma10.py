@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import sqlite3
+import struct
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -22,6 +23,7 @@ from .sma10_provider import Sma10SourceError, fetch_alpha_vantage, fetch_nasdaq,
 
 logger = logging.getLogger(__name__)
 RULE_VERSION = "sma10-reduction-v1"
+HISTORY_VERIFICATION_SESSIONS = 60
 _CACHE_HOURS = 4
 _DATA_ERRORS = frozenset({
     "IDENTITY_UNVERIFIED", "CORPORATE_ACTION_UNRESOLVED", "INVALID_DATE",
@@ -208,6 +210,25 @@ def calculate_reference(bars: list[dict[str, Any]], *, near_pct: float = 2.0) ->
     }
 
 
+def suspend_reference(row: dict[str, Any]) -> None:
+    row.update(signal="SIGNAL_UNAVAILABLE", near_ma=False, is_new_event=False, event_on_target_date=False)
+    for key in ("sma10", "previous_sma10", "deviation_pct", "sma_direction", "next_flat_close",
+                "consecutive_below_days", "streak_is_exact", "first_below_date"):
+        row.pop(key, None)
+
+
+def _confirmed_close(close: float, corroborating_close: float, *, yahoo: bool) -> float:
+    # Yahoo chart quotes can carry a binary32 approximation of the same price.
+    # Only snap to the corroborating quote when it round-trips to that value.
+    if yahoo:
+        try:
+            if struct.unpack("!f", struct.pack("!f", corroborating_close))[0] == close:
+                return corroborating_close
+        except OverflowError:
+            pass
+    return close
+
+
 def assess_sources(symbol: str, target: date, sources: dict[str, dict[str, Any]],
                    settings: Sma10Settings, *, valid_from: date | None = None) -> dict[str, Any]:
     base: dict[str, Any] = {"symbol": symbol, "target_date": target.isoformat(),
@@ -257,22 +278,30 @@ def assess_sources(symbol: str, target: date, sources: dict[str, dict[str, Any]]
         return {**base, "quality": "INSUFFICIENT_HISTORY", "reason": "不足 12 個完整交易日"}
     # Sixty SMA states need nine earlier closes. Limit the streak calculation
     # to the exact input window checked against the other source.
-    bars = bars[-(settings.history_sessions + 9):]
+    signal_window = settings.history_sessions + 9
+    bars = bars[-max(signal_window, HISTORY_VERIFICATION_SESSIONS):]
     if not _contiguous(bars) or not all(_complete_ohlcv(bar) for bar in bars):
         return {**base, "quality": "INSUFFICIENT_HISTORY", "reason": "歷史日線缺漏或 OHLCV 未完整確認"}
     second = fresh.get("nasdaq") or (fresh.get("alpha_vantage") if authority.get("source") == "yahoo" else None)
     if not second or second["bars"][-1]["date"] != target.isoformat():
         return {**base, "quality": "SINGLE_SOURCE", "reason": "缺少同日第二來源，暫停減碼參考"}
     other = {bar["date"]: bar for bar in second["bars"]}
-    comparison = bars
-    if any(bar["date"] not in other for bar in comparison):
+    if any(bar["date"] not in other for bar in bars):
         return {**base, "quality": "SINGLE_SOURCE", "reason": "第二來源歷史不完整，暫停減碼參考"}
+    corroborating = [other[bar["date"]] for bar in bars]
+    normalized = [
+        {**bar, "close": _confirmed_close(bar["close"], alternative["close"], yahoo=primary.get("source") == "yahoo")}
+        for bar, alternative in zip(bars, corroborating)
+    ]
     tolerance = Decimal(str(settings.tolerance_usd))
-    if any(abs(Decimal(str(bar["close"])) - Decimal(str(other[bar["date"]]["close"]))) > tolerance
-           for bar in comparison):
+    if any(abs(Decimal(str(bar["close"])) - Decimal(str(alternative["close"]))) > tolerance
+           for bar, alternative in zip(normalized, corroborating)):
         return {**base, "quality": "SOURCE_CONFLICT", "reason": "同日收盤價來源衝突，暫停減碼參考"}
-    reference = calculate_reference(bars, near_pct=settings.near_pct)
-    return {**base, **reference, "quality": "VERIFIED", "comparison_sessions": len(comparison),
+    reference = calculate_reference(normalized[-signal_window:], near_pct=settings.near_pct)
+    alternative = calculate_reference(corroborating[-signal_window:], near_pct=settings.near_pct)
+    if any(reference[key] != alternative[key] for key in ("signal", "consecutive_below_days", "streak_is_exact")):
+        return {**base, "quality": "SOURCE_CONFLICT", "reason": "兩個來源對跌破 10MA 的判定不同，暫停減碼參考"}
+    return {**base, **reference, "quality": "VERIFIED", "comparison_sessions": len(bars),
             "price_basis": primary.get("basis", "UNKNOWN"), "rule_version": RULE_VERSION}
 
 
@@ -363,7 +392,7 @@ def _stability(conn: sqlite3.Connection, target: date, settings: Sma10Settings,
 def _same_reference(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> bool:
     keys = ("symbol", "as_of_date", "close", "sma10", "previous_sma10", "deviation_pct",
             "sma_direction", "consecutive_below_days", "streak_is_exact", "first_below_date",
-            "near_ma", "signal", "quality", "price_basis")
+            "near_ma", "signal", "quality", "price_basis", "comparison_sessions")
     def signature(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
         return sorted(tuple(row.get(key) for key in keys) + (tuple(sorted(
             (source.get("source"), source.get("as_of_date"), source.get("basis"))
@@ -374,6 +403,22 @@ def _same_reference(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> 
 def _settings_snapshot(settings: Sma10Settings) -> dict[str, Any]:
     return {"near_pct": settings.near_pct, "tolerance_usd": settings.tolerance_usd,
             "history_sessions": settings.history_sessions}
+
+
+def _conflicts_to_retry(conn: sqlite3.Connection, target: date, known_at: datetime) -> set[str]:
+    candidates = conn.execute(
+        """SELECT results_json FROM sma10_runs WHERE target_date=? AND generated_at<=?
+           ORDER BY generated_at DESC, rowid DESC""",
+        (target.isoformat(), _utc(known_at).isoformat()),
+    )
+    for (raw,) in candidates:
+        try:
+            previous = json.loads(raw)
+            if previous.get("live_session") is True:
+                return {row["symbol"] for row in previous["rows"] if row.get("quality") == "SOURCE_CONFLICT"}
+        except (ValueError, TypeError, AttributeError, KeyError):
+            continue
+    return set()
 
 
 def build_sma10_monitor(conn: sqlite3.Connection, tickers: list[TickerConfig], settings: Sma10Settings,
@@ -395,12 +440,14 @@ def build_sma10_monitor(conn: sqlite3.Connection, tickers: list[TickerConfig], s
     observations: dict[str, dict[str, dict[str, Any]]] = {symbol: {} for symbol in ordered}
     pending: list[tuple[str, str, date | None]] = []
     fetched_payloads: list[tuple[str, str, datetime, dict[str, Any]]] = []
+    conflicts = _conflicts_to_retry(conn, target, known_at) if online else set()
     for symbol in ordered:
         ticker = by_symbol[symbol]
         instrument_id, valid_from, _identity_source = _instrument(ticker)
         identities[symbol] = (instrument_id, valid_from)
         for source in ("yahoo", "nasdaq"):
-            cached = _cached_fetch(conn, instrument_id, target, source, known_at, offline=not online)
+            cached = (None if symbol in conflicts else
+                      _cached_fetch(conn, instrument_id, target, source, known_at, offline=not online))
             if cached:
                 observations[symbol][source] = cached
             elif online and (not valid_from or target >= valid_from):
@@ -433,7 +480,8 @@ def build_sma10_monitor(conn: sqlite3.Connection, tickers: list[TickerConfig], s
             yahoo_fresh = bool(yahoo.get("bars") and yahoo["bars"][-1]["date"] == target.isoformat())
             nasdaq_fresh = bool(nasdaq.get("bars") and nasdaq["bars"][-1]["date"] == target.isoformat())
             require_splits = not yahoo_fresh and nasdaq_fresh
-            cached = _cached_fetch(conn, identities[symbol][0], target, "alpha_vantage", clock(), offline=False)
+            cached = (None if symbol in conflicts else
+                      _cached_fetch(conn, identities[symbol][0], target, "alpha_vantage", clock(), offline=False))
             if cached and (not require_splits or cached.get("corporate_actions_known")):
                 observations[symbol]["alpha_vantage"] = cached
                 continue
@@ -447,6 +495,15 @@ def build_sma10_monitor(conn: sqlite3.Connection, tickers: list[TickerConfig], s
             observations[symbol]["alpha_vantage"] = payload
             if payload.get("error") in {"QUOTA_OR_CAPABILITY", "RATE_LIMIT", "HTTP_401", "HTTP_403"}:
                 break
+    elif not online and settings.alpha_vantage_enabled:
+        for symbol, payloads in observations.items():
+            if all(payloads.get(source, {}).get("bars")
+                   and payloads[source]["bars"][-1]["date"] == target.isoformat()
+                   for source in ("yahoo", "nasdaq")):
+                continue
+            cached = _cached_fetch(conn, identities[symbol][0], target, "alpha_vantage", known_at, offline=True)
+            if cached:
+                payloads["alpha_vantage"] = cached
     # Only acquire the database writer after all bounded network requests have
     # finished, so the local Save API is not blocked during fetches.
     for symbol in ordered:
@@ -469,25 +526,27 @@ def build_sma10_monitor(conn: sqlite3.Connection, tickers: list[TickerConfig], s
         instrument_id, valid_from = identities[symbol]
         row = assess_sources(symbol, target, observations[symbol], settings, valid_from=valid_from)
         if expired_report_day:
-            row.update(quality="STALE_DATA", signal="SIGNAL_UNAVAILABLE", near_ma=False,
-                       reason="報表日期已過，請等待重新產生")
-            for key in ("sma10", "previous_sma10", "deviation_pct", "sma_direction", "next_flat_close"):
-                row.pop(key, None)
+            row.update(quality="STALE_DATA", reason="報表日期已過，請等待重新產生")
+            suspend_reference(row)
         row["company_name"] = ticker.company_name
         row["priority"] = symbol in settings.priority_symbols
         row["position_status"] = ticker.position.status
-        row["is_new_event"] = _record_episode(conn, instrument_id, row, target, clock(),
+        event_cutoff = clock() if current_report else known_at
+        row["is_new_event"] = _record_episode(conn, instrument_id, row, target, event_cutoff,
                                                allow_new=current_report)
         row["event_on_target_date"] = bool(row.get("signal") == "REDUCE_CANDIDATE" and conn.execute(
-            "SELECT 1 FROM sma10_signal_episodes WHERE instrument_id=? AND signal_date=? AND rule_version=? LIMIT 1",
-            (instrument_id, target.isoformat(), RULE_VERSION)).fetchone())
+            """SELECT 1 FROM sma10_signal_episodes
+               WHERE instrument_id=? AND signal_date=? AND rule_version=? AND created_at<=? LIMIT 1""",
+            (instrument_id, target.isoformat(), RULE_VERSION, _utc(event_cutoff).isoformat())).fetchone())
         rows.append(row)
     verified = sum(row.get("quality") == "VERIFIED" for row in rows)
-    history_covered = sum(row.get("quality") == "VERIFIED" and row.get("comparison_sessions", 0) >= 60 for row in rows)
+    history_covered = sum(row.get("quality") == "VERIFIED"
+                          and row.get("comparison_sessions", 0) >= HISTORY_VERIFICATION_SESSIONS for row in rows)
     current_closes = sum(row.get("as_of_date") == target.isoformat() for row in rows)
     prior = conn.execute("""SELECT results_json FROM sma10_runs WHERE target_date=?
-                            AND status IN ('SUCCESS','REUSED') ORDER BY generated_at DESC, rowid DESC LIMIT 1""",
-                         (target.isoformat(),)).fetchone()
+                            AND generated_at<=? AND status IN ('SUCCESS','REUSED')
+                            ORDER BY generated_at DESC, rowid DESC LIMIT 1""",
+                         (target.isoformat(), _utc(known_at).isoformat())).fetchone()
     reused = False
     if prior:
         try:

@@ -21,6 +21,7 @@ from .models import DailyReport, MARKET_LABELS, MarketContext, NewsArticle, Posi
 from .news import EVENT_LABELS, normalize_title
 from .earnings import schedule_priority, report_earnings_date, schedule_has_passed
 from .market_sessions import execution_price_integrity, latest_completed_session_day, next_session_close
+from .sma10 import HISTORY_VERIFICATION_SESSIONS, suspend_reference
 from .valuation import format_metric_value
 from .period_contract import (
     validated_report, validated_ticker, sanitize_period_metrics, metric_period, PERIOD_REQUIREMENTS, NASDAQ_REPORTED_PERIODS,
@@ -238,17 +239,24 @@ def sma10_priority_view(report: DailyReport) -> list[dict[str, object]]:
     for symbol in symbols:
         item = items.get(str(symbol))
         if item is None:
-            rows.append({"symbol": str(symbol), "score": None, "status": "資料不足", "failed_gates": []})
+            rows.append({"symbol": str(symbol), "score": None, "status": "資料不足",
+                         "failed_gates": [], "pathway_checks": []})
             continue
         score = right_side_score(item, benchmarks)
         plan = right_side_execution_plan(report, item)
         failed = [zh_text(str(gate.get("detail") or gate.get("label") or ""))
                   for gate in (plan or {}).get("gates", [])
                   if gate.get("required") and not gate.get("passed")]
+        checks = [
+            {"key": check["key"], "label": zh_text(str(check["label"])), "status": zh_text(str(check["status"])),
+             "detail": "" if check["detail"] == "N/A" else zh_text(str(check["detail"])), "passed": check["passed"]}
+            for check in (plan or {}).get("pathway_checks", [])
+            if check["key"] in {"breakout", "pullback"}
+        ]
         rows.append({"symbol": item.ticker.symbol,
                      "score": score.get("score") if score else None,
                      "status": zh_text(str(plan.get("status_label", "資料不足"))) if plan else "資料不足",
-                     "failed_gates": failed[:2]})
+                     "failed_gates": failed[:2], "pathway_checks": checks})
     return sorted(rows, key=lambda row: (row["score"] is None,
                                        -int(row["score"]) if row["score"] is not None else 0,
                                        str(row["symbol"])))
@@ -279,20 +287,24 @@ def sma10_monitor_view(report: DailyReport) -> dict[str, object]:
         elif row.get("quality") == "VERIFIED" and row.get("as_of_date") != expected.isoformat():
             row.update(quality="STALE_DATA", reason="此股票的收盤日期與目標交易日不一致")
         if row.get("quality") != "VERIFIED":
-            row.update(signal="SIGNAL_UNAVAILABLE", near_ma=False, is_new_event=False)
-            for key in ("sma10", "previous_sma10", "deviation_pct", "sma_direction", "next_flat_close"):
-                row.pop(key, None)
+            suspend_reference(row)
         ticker = tickers.get(str(row.get("symbol", "")))
         row["quality_label"] = labels.get(str(row.get("quality", "")), "資料未確認")
         row["position_status"] = ticker.position.status if ticker else "watchlist"
         rows.append(row)
     run_labels = {"SUCCESS": "完整", "REUSED": "沿用有效交易日", "DEGRADED": "部分資料不足", "FAILED": "資料取得失敗"}
     verified_count = sum(row.get("quality") == "VERIFIED" for row in rows)
+    history_covered = sum(row.get("quality") == "VERIFIED"
+                          and row.get("comparison_sessions", 0) >= HISTORY_VERIFICATION_SESSIONS for row in rows)
+    current_closes = sum(expected is not None and row.get("as_of_date") == expected.isoformat()
+                         and row.get("close") is not None for row in rows)
     status = "FAILED" if stale_monitor else str(monitor.get("status", ""))
     requested_count = int(monitor.get("requested_count", len(rows)) or 0)
     if status in {"SUCCESS", "REUSED"} and (not requested_count or verified_count != requested_count):
-        status = "DEGRADED" if any(row.get("as_of_date") == monitor.get("target_date") and row.get("close") for row in rows) else "FAILED"
+        status = "DEGRADED" if current_closes else "FAILED"
     return {**monitor, "rows": rows, "status": status, "verified_count": verified_count,
+            "history_covered_count": history_covered, "current_close_count": current_closes,
+            "stability": None if stale_monitor else monitor.get("stability"),
             "status_label": run_labels.get(status, "資料未確認"),
             "risk_count": sum(row.get("signal") in {"REDUCE_CANDIDATE", "RISK_CONTROL"} for row in rows)}
 
@@ -510,29 +522,50 @@ def _write_report_locked(report: DailyReport, output_dir: str | Path, local_api_
         ),
         brief_path: portfolio_brief(report),
     }
-    if report.sma10_monitor:
-        monitor_export = sma10_monitor_view(report)
+    monitor_export = sma10_monitor_view(report)
+    if monitor_export:
         monitor_export["priority_right_side"] = sma10_priority_view(report)
-        rendered[output_path / f"{report.report_date.isoformat()}-sma10.json"] = json.dumps(
-            monitor_export, ensure_ascii=False, indent=2, default=str, allow_nan=False
-        ) + "\n"
-        fields = ("symbol", "target_date", "as_of_date", "close", "sma10", "deviation_pct",
-                  "sma_direction", "consecutive_below_days", "streak_is_exact", "near_ma",
-                  "signal", "quality", "reason", "price_basis", "is_new_event", "event_on_target_date")
-        stream = io.StringIO(newline="")
-        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(monitor_export.get("rows", []))
-        rendered[output_path / f"{report.report_date.isoformat()}-sma10.csv"] = stream.getvalue()
+    sma10_artifacts = render_sma10_artifacts(output_path, report.report_date, monitor_export)
+    rendered.update(sma10_artifacts)
     audit = audit_dashboard(report, rendered[html_path])
     daily = prepare_daily_journal(
         report, rendered[markdown_path],
         output_path / f"{report.report_date.isoformat()}-daily-review.json",
         source_html=rendered[html_path], source_brief=rendered[brief_path], report_audit=audit,
+        sma10_artifacts=sma10_artifacts,
     )
     rendered.update(render_daily_artifacts(daily, output_path))
     _validate_rendered_report(report.report_date, rendered)
+    write_report_artifacts(rendered)
+    validate_report_paths(paths, report.report_date)
+    return paths
 
+
+def render_sma10_artifacts(directory: Path, report_date: date, monitor: dict[str, object] | None,
+                           *, inactive_status: str = "DISABLED") -> dict[Path, str]:
+    stem = report_date.isoformat()
+    json_path = directory / f"{stem}-sma10.json"
+    csv_path = directory / f"{stem}-sma10.csv"
+    if not monitor:
+        if not (json_path.exists() or csv_path.exists()):
+            return {}
+        # Replace both same-day exports so old signals cannot outlive the report.
+        monitor = {"status": inactive_status, "target_date": None, "verified_count": 0,
+                   "requested_count": 0, "rows": []}
+    exported = {**monitor, "report_date": stem}
+    fields = ("symbol", "target_date", "as_of_date", "close", "sma10", "deviation_pct",
+              "sma_direction", "consecutive_below_days", "streak_is_exact", "near_ma",
+              "signal", "quality", "reason", "price_basis", "is_new_event", "event_on_target_date")
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(exported.get("rows", []))
+    return {json_path: json.dumps(exported, ensure_ascii=False, indent=2, default=str, allow_nan=False) + "\n",
+            csv_path: stream.getvalue()}
+
+
+def write_report_artifacts(rendered: dict[Path, str]) -> None:
+    """Stage a report publication while the caller holds the report lock."""
     staged: dict[Path, Path] = {}
     try:
         for target, content in rendered.items():
@@ -550,11 +583,9 @@ def _write_report_locked(report: DailyReport, output_dir: str | Path, local_api_
                 os.fsync(handle.fileno())
         for target, temporary in staged.items():
             os.replace(temporary, target)
-        validate_report_paths(paths, report.report_date)
     finally:
         for temporary in staged.values():
             temporary.unlink(missing_ok=True)
-    return paths
 
 
 def validate_report_paths(paths: ReportPaths, report_date: date, *, require_daily: bool = True) -> dict | None:
@@ -4936,6 +4967,7 @@ def right_side_execution_plan(report: DailyReport, item: TickerReport) -> dict[s
         "waiting_title": waiting_title,
         "waiting_detail": waiting_detail,
         "watch_references": watch_references if price_guard["passed"] else [],
+        "pathway_checks": checklist["checks"] if checklist and price_guard["passed"] else [],
         "entry_trigger": trigger if price_guard["passed"] else None,
         "entry_reference": entry_reference if price_guard["passed"] else None,
         "invalidation": display_invalidation,

@@ -4266,7 +4266,9 @@
             <li class="sma10-row" data-sma10-priority="{{ row.symbol }}">
               <a href="#ticker-{{ row.symbol|lower }}">{{ row.symbol }}</a>
               <span>右側評分：{{ row.score if row.score is not none else '資料不足' }}</span>
-              <span>{{ row.status|zh_text }}{% if row.failed_gates %} · {{ row.failed_gates|join('；')|zh_text }}{% endif %}</span>
+              <span>{{ row.status|zh_text }}{% if row.failed_gates %} · {{ row.failed_gates|join('；')|zh_text }}{% endif %}
+                {% for check in row.pathway_checks %}<br><span class="sma10-meta" data-entry-check="{{ check.key }}">{{ check.label }}：{{ check.status }}{% if check.detail %}（{{ check.detail }}）{% endif %}</span>{% endfor %}
+              </span>
             </li>
             {% endfor %}
           </ol>

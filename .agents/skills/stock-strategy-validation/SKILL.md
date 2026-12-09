@@ -12,6 +12,7 @@ Keep candidate rankings transparent, market-aware, and testable. A strategy matc
 ## Files
 
 - `src/stock_daily_research/report.py`: diagnostics, strategy scores, execution gates, and validation summaries.
+- `src/stock_daily_research/sma10.py` and `tests/test_sma10.py`: US holding-risk rules and regression cases.
 - `src/stock_daily_research/runner.py`: signal persistence timing and report assembly.
 - `src/stock_daily_research/storage.py`: report runs, snapshots, and right-side signal history.
 - `src/stock_daily_research/models.py`: immutable signal and history models.
@@ -27,6 +28,12 @@ Keep candidate rankings transparent, market-aware, and testable. A strategy matc
 - Rank within each market so a US universe cannot crowd out Taiwan or crypto.
 - Keep position state and user-authored plans separate from objective setup quality.
 - Do not move calculation logic into Jinja or client-side JavaScript.
+
+## US 10MA Holding Risk
+
+- Treat 10MA and the 2% proximity flag as holding-risk context. The priority list uses the existing right-side score, breakout and pullback checks, and execution gates.
+- Normalize Yahoo rounding noise only when the second quote confirms it. Both sources must agree on the below-MA streak. Test a close exactly on the MA, a genuine disagreement within the price tolerance, and independence from right-side scoring.
+- Require 60 matched closes for coverage acceptance. The configured signal lookback controls streak calculation. In historical replays, bound price observations, event creation, and prior runs by the report cutoff.
 
 ## Current Dimensions
 

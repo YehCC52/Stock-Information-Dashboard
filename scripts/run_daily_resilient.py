@@ -18,7 +18,9 @@ from zoneinfo import ZoneInfo
 import requests
 import yaml
 
-from stock_daily_research.report import ReportPaths, report_output_dir, validate_report_paths
+from stock_daily_research.report import (
+    ReportPaths, render_sma10_artifacts, report_output_dir, validate_report_paths, write_report_artifacts,
+)
 from stock_daily_research.report_audit import audit_refresh_reason, completed_sessions, valid_audit, watchlist_scope
 from stock_daily_research.config import load_config
 from stock_daily_research.exchange_calendars import refresh_exchange_calendars
@@ -106,23 +108,6 @@ def _most_recent_verified_report_date(report_date: date, *, lookback_days: int =
     return None
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Replace one report artifact atomically, never leaving a partial file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
 def _publish_unavailable_report(report_date: date, reason: str) -> None:
     from stock_daily_research.publication import report_publication_lock
     with report_publication_lock(_report_paths(report_date).html.parent, report_date):
@@ -181,17 +166,18 @@ def _publish_unavailable_report_locked(report_date: date, reason: str) -> None:
             f"{notice}：{reason}。未顯示未經驗證的價格或交易訊號；背景排程會自動重試。\n"
         ),
     }
+    sma10_artifacts = render_sma10_artifacts(paths.html.parent, report_date, None, inactive_status="FAILED")
+    rendered.update(sma10_artifacts)
     daily = prepare_daily_journal(
         DailyReport(report_date=report_date, generated_at=datetime.now(TIMEZONE),
                     ticker_reports=[], warnings=[notice, detail]),
         rendered[paths.markdown],
         paths.html.with_name(f"{report_date.isoformat()}-daily-review.json"),
         source_html=rendered[paths.html], source_brief=rendered[paths.brief],
-        available=False,
+        available=False, sma10_artifacts=sma10_artifacts,
     )
     rendered.update(render_daily_artifacts(daily, paths.html.parent))
-    for path, content in rendered.items():
-        _atomic_write_text(path, content)
+    write_report_artifacts(rendered)
     validate_report_paths(paths, report_date)
 
 
@@ -330,7 +316,9 @@ def _write_status(
         monitor_path = report_output_dir(REPORTS_DIR, report_date) / f"{report_date.isoformat()}-sma10.json"
         try:
             monitor = json.loads(monitor_path.read_text(encoding="utf-8"))
-            if monitor.get("report_date") == report_date.isoformat() and monitor.get("status") in {"SUCCESS", "REUSED", "DEGRADED", "FAILED"}:
+            if monitor.get("report_date") == report_date.isoformat() and monitor.get("status") in {
+                "SUCCESS", "REUSED", "DEGRADED", "FAILED", "DISABLED",
+            }:
                 payload["sma10_data_status"] = monitor["status"]
         except (OSError, ValueError, AttributeError):
             pass

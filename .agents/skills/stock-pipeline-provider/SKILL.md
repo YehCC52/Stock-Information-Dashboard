@@ -15,6 +15,7 @@ Integrate reliable data without making one provider failure abort the report. Fr
 | --- | --- | --- |
 | Google News RSS | `news.py` | Per ticker |
 | yfinance price, valuation, technicals, earnings | `valuation.py` | Per ticker |
+| Yahoo, Nasdaq, optional Alpha Vantage daily closes | `sma10_provider.py`, `sma10.py` | Configured US 10MA symbols |
 | Official macro calendar | `macro.py` | Global |
 | Official Taiwan disclosures | `taiwan_market.py` | Taiwan ticker batch |
 | Manual X signals | `x_signals.py` | Local file, global load |
@@ -65,6 +66,7 @@ Check asset capabilities before a request:
 - Never relabel stale fallback as current data.
 - Avoid repeated requests when the upstream source cannot provide that asset class.
 - One failed ticker must not discard successful results for other tickers.
+- For US 10MA, retain each source's price and adjustment basis. Keep SPCX's SpaceX identity separate from the former ETF. Retry the prior run's conflicting symbols on the next online attempt. Offline replay may read enabled Alpha Vantage observations and split evidence available by the report cutoff.
 
 ## Storage Rules
 

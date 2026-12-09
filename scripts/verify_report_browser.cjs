@@ -100,8 +100,10 @@ async function verifySma10(page, testCase) {
   for (const expected of ['收盤 98.00', '10MA 100.00', '乖離 -2.00%', '接近 10MA', '連續兩個交易日收盤跌破', '雙來源已核對']) {
     assert.ok(googl.includes(expected), `GOOGL 10MA evidence missing: ${expected}`);
   }
-  assert.equal(await group.locator('[data-sma10-priority="GOOGL"]').isVisible(), true,
-    'entry and reduction references must coexist');
+  const entry = group.locator('[data-sma10-priority="GOOGL"]');
+  assert.equal(await entry.isVisible(), true, 'entry and reduction references must coexist');
+  assert.match(await entry.locator('[data-entry-check="breakout"]').innerText(), /突破進場/);
+  assert.match(await entry.locator('[data-entry-check="pullback"]').innerText(), /回檔進場/);
   const tsla = clean(await group.locator('[data-sma10-symbol="TSLA"]').innerText());
   assert.ok(tsla.includes('來源衝突'));
   assert.ok(!tsla.includes('10MA 100.00'), 'unverified 10MA must not be shown as actionable');

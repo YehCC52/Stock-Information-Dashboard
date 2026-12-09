@@ -1,8 +1,10 @@
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+import csv
 import json
 import sqlite3
+import struct
 
 import pytest
 
@@ -12,7 +14,7 @@ from stock_daily_research.market_sessions import is_market_session, latest_compl
 from stock_daily_research.models import DailyReport, Sma10Settings, TickerConfig, TickerReport, ValuationSnapshot
 from stock_daily_research.report import (
     right_side_check, right_side_execution_plan, right_side_score,
-    sma10_monitor_view, sma10_priority_view, write_report,
+    sma10_monitor_view, sma10_priority_view, validate_report_paths, write_report,
 )
 from stock_daily_research.sma10 import (
     _cached_fetch, _record_episode, _reserve_alpha_quota, _save_fetch, _stability, assess_sources, build_sma10_monitor, calculate_reference,
@@ -99,6 +101,56 @@ def test_two_sources_freshness_conflict_and_history_gap():
     assert gap["quality"] == "INSUFFICIENT_HISTORY" and gap["signal"] == "SIGNAL_UNAVAILABLE"
 
 
+def test_yahoo_float_tail_does_not_turn_equal_closes_into_two_breaks():
+    closes = [100.02] * 61 + [100.01, 100.03] * 4 + [100.02, 100.02]
+    sources = _sources(_bars(closes))
+    for bar in sources["yahoo"]["bars"]:
+        bar["close"] = struct.unpack("!f", struct.pack("!f", bar["close"]))[0]
+    result = assess_sources("GOOGL", date(2026, 12, 3), sources, Sma10Settings())
+    assert (result["quality"], result["signal"], result["consecutive_below_days"]) == ("VERIFIED", "ABOVE_OR_ON", 0)
+    assert result["close"] == result["sma10"] == 100.02
+    assert sources["yahoo"]["bars"][-1]["close"] != 100.02
+
+    sources = _sources(_bars([100] * 70 + [99.99, 99.99]))
+    for bar in sources["nasdaq"]["bars"][-2:]:
+        bar["close"] = 100.0
+    conflict = assess_sources("GOOGL", date(2026, 12, 3), sources, Sma10Settings())
+    assert conflict["quality"] == "SOURCE_CONFLICT"
+    assert conflict["signal"] == "SIGNAL_UNAVAILABLE"
+    assert "跌破" in conflict["reason"]
+
+
+def test_retry_refreshes_conflicting_ticker_without_refetching_verified_ticker(tmp_path, monkeypatch):
+    import stock_daily_research.sma10 as monitor
+    at = datetime(2026, 12, 4, 6, tzinfo=timezone.utc)
+    bars = _bars([100] * 70)
+    calls = []
+    needs_correction = True
+
+    def fetch(source, symbol, target, valid_from):
+        calls.append((source, symbol))
+        payload = _sources([dict(bar) for bar in bars])[source]
+        if needs_correction and (source, symbol) == ("nasdaq", "GOOGL"):
+            payload["bars"][-1]["close"] = 101
+        return payload
+
+    monkeypatch.setattr(monitor, "_fetch", fetch)
+    tickers = [TickerConfig("GOOGL", "Alphabet"), TickerConfig("TSLA", "Tesla")]
+    settings = Sma10Settings(enabled=True, symbols=("GOOGL", "TSLA"))
+    conn = init_db(tmp_path / "conflict.sqlite3")
+    first = build_sma10_monitor(conn, tickers, settings, at.date(), at, online=True,
+                                current_report=True, clock=lambda: at)
+    assert [row["quality"] for row in first["rows"]] == ["SOURCE_CONFLICT", "VERIFIED"]
+    calls.clear()
+    needs_correction = False
+    later = at + timedelta(minutes=30)
+    retry = build_sma10_monitor(conn, tickers, settings, later.date(), later, online=True,
+                                current_report=True, clock=lambda: later)
+    assert sorted(calls) == [("nasdaq", "GOOGL"), ("yahoo", "GOOGL")]
+    assert retry["status"] == "SUCCESS"
+    conn.close()
+
+
 def test_split_does_not_mix_price_scales():
     bars = _bars([100] * 75)
     target = date.fromisoformat(bars[-1]["date"])
@@ -154,6 +206,13 @@ def test_monitor_fails_over_to_alpha_and_nasdaq_with_split_evidence(tmp_path: Pa
     assert ("alpha_vantage", True) in calls
     assert result["status"] == "SUCCESS" and result["rows"][0]["quality"] == "VERIFIED"
     assert conn.execute("SELECT COUNT(*) FROM sma10_alpha_quota").fetchone()[0] == 2
+    monkeypatch.delenv("ALPHA_VANTAGE_API_KEY")
+    calls.clear()
+    later = now + timedelta(minutes=1)
+    replayed = build_sma10_monitor(conn, [TickerConfig("GOOGL", "Alphabet")], settings, later.date(), later,
+                                   online=False, current_report=True, clock=lambda: later)
+    assert not calls and replayed["status"] == "REUSED"
+    assert replayed["rows"][0]["signal"] == "REDUCE_CANDIDATE"
     conn.close()
 
 
@@ -376,6 +435,49 @@ def test_short_verified_history_does_not_pass_60_session_acceptance(tmp_path: Pa
     conn.close()
 
 
+def test_shorter_signal_window_still_verifies_sixty_closes(tmp_path: Path, monkeypatch):
+    import stock_daily_research.sma10 as monitor
+    at = datetime(2026, 12, 4, 6, tzinfo=timezone.utc)
+    bars = _bars(list(range(200, 130, -1)))
+    payloads = _sources(bars)
+    monkeypatch.setattr(monitor, "_fetch", lambda source, *args: dict(payloads[source]))
+    conn = init_db(tmp_path / "coverage.sqlite3")
+    settings = Sma10Settings(enabled=True, symbols=("GOOGL",), history_sessions=30)
+    result = build_sma10_monitor(conn, [TickerConfig("GOOGL", "Alphabet")], settings, at.date(), at,
+                                 online=True, current_report=True, clock=lambda: at)
+    row = result["rows"][0]
+    assert result["status"] == "SUCCESS" and result["history_covered_count"] == 1
+    assert row["comparison_sessions"] == 60
+    assert row["consecutive_below_days"] == 30 and row["streak_is_exact"] is False
+    conn.close()
+
+
+def test_historical_replay_cannot_see_later_event_or_run(tmp_path: Path):
+    from zoneinfo import ZoneInfo
+    from stock_daily_research.sma10 import _instrument
+
+    zone = ZoneInfo("Asia/Taipei")
+    cutoff = datetime(2026, 12, 4, 23, 59, 59, tzinfo=zone)
+    later = cutoff + timedelta(seconds=2)
+    target = date(2026, 12, 3)
+    bars = _bars([100] * 70 + [95, 94])
+    ticker = TickerConfig("GOOGL", "Alphabet")
+    settings = Sma10Settings(enabled=True, symbols=("GOOGL",))
+    conn = init_db(tmp_path / "as-of.sqlite3")
+    for source, payload in _sources(bars).items():
+        _save_fetch(conn, _instrument(ticker)[0], target, source, cutoff - timedelta(minutes=1), payload)
+    conn.commit()
+    live = build_sma10_monitor(conn, [ticker], settings, later.date(), later,
+                               online=False, current_report=True, clock=lambda: later)
+    assert live["rows"][0]["event_on_target_date"] is True
+    historical = build_sma10_monitor(conn, [ticker], settings, cutoff.date(), cutoff,
+                                     online=False, current_report=False, clock=lambda: later)
+    assert historical["status"] == "SUCCESS"
+    assert historical["rows"][0]["signal"] == "REDUCE_CANDIDATE"
+    assert historical["rows"][0]["event_on_target_date"] is False
+    conn.close()
+
+
 def test_priority_ranking_does_not_depend_on_sma10(tmp_path: Path):
     instant = datetime(2026, 12, 4, 8, tzinfo=timezone.utc)
     ticker = TickerConfig("GOOGL", "Alphabet Inc.")
@@ -400,6 +502,7 @@ def test_priority_ranking_does_not_depend_on_sma10(tmp_path: Path):
     assert "既有右側加碼分析" in html and "10MA 減碼參考" in html
     exported = json.loads(paths.html.with_name("2026-12-04-sma10.json").read_text())
     assert exported["rows"][0]["signal"] == "REDUCE_CANDIDATE"
+    assert [check["key"] for check in exported["priority_right_side"][0]["pathway_checks"]] == ["breakout", "pullback"]
     assert paths.html.with_name("2026-12-04-sma10.csv").is_file()
 
 
@@ -408,8 +511,10 @@ def test_report_suppresses_stale_or_unverified_10ma_even_if_fields_are_present(t
     item = TickerReport(TickerConfig("GOOGL", "Alphabet"), [], [], None, None)
     monitor = {"status": "SUCCESS", "report_date": "2026-12-04", "target_date": "2026-12-02",
                "requested_count": 1, "verified_count": 1, "priority_symbols": ["GOOGL"],
+               "history_covered_count": 1, "current_close_count": 1,
                "rows": [{"symbol": "GOOGL", "quality": "VERIFIED", "signal": "REDUCE_CANDIDATE",
-                         "reason": "舊訊號", "close": 90, "sma10": 100, "deviation_pct": -10}]}
+                         "reason": "舊訊號", "close": 90, "sma10": 100, "deviation_pct": -10,
+                         "consecutive_below_days": 2, "event_on_target_date": True, "comparison_sessions": 69}]}
     report = DailyReport(date(2026, 12, 4), instant, [item], sma10_monitor=monitor)
     view = sma10_monitor_view(report)
     assert view["status"] == "FAILED" and view["verified_count"] == 0
@@ -418,11 +523,41 @@ def test_report_suppresses_stale_or_unverified_10ma_even_if_fields_are_present(t
     paths = write_report(report, tmp_path)
     saved = json.loads(paths.html.with_name("2026-12-04-sma10.json").read_text())
     assert saved["status"] == "FAILED" and "sma10" not in saved["rows"][0]
+    assert saved["history_covered_count"] == saved["current_close_count"] == 0
+    assert saved["rows"][0]["event_on_target_date"] is False
+    assert "consecutive_below_days" not in saved["rows"][0]
     bad_row = {**monitor["rows"][0], "as_of_date": "2026-12-02"}
     supposedly_fresh = replace(report, sma10_monitor={**monitor, "target_date": "2026-12-03", "rows": [bad_row]})
     view = sma10_monitor_view(supposedly_fresh)
     assert view["status"] == "FAILED" and view["rows"][0]["quality"] == "STALE_DATA"
     assert "sma10" not in view["rows"][0]
+
+
+@pytest.mark.parametrize("new_status", ["FAILED", "DISABLED"])
+def test_same_day_fallback_replaces_signal_exports_and_validation_checks_them(tmp_path, monkeypatch, new_status):
+    import scripts.run_daily_resilient as scheduled
+    monkeypatch.setattr(scheduled, "REPORTS_DIR", tmp_path)
+    instant = datetime(2026, 12, 4, 8, tzinfo=timezone.utc)
+    item = TickerReport(TickerConfig("GOOGL", "Alphabet"), [], [], None, None)
+    monitor = {"status": "SUCCESS", "target_date": "2026-12-03", "requested_count": 1,
+               "rows": [{"symbol": "GOOGL", "quality": "VERIFIED", "as_of_date": "2026-12-03",
+                         "signal": "REDUCE_CANDIDATE", "reason": "連續兩日跌破"}]}
+    report = DailyReport(instant.date(), instant, [item], sma10_monitor=monitor)
+    paths = write_report(report, tmp_path)
+    json_path = paths.html.with_name("2026-12-04-sma10.json")
+    csv_path = paths.html.with_name("2026-12-04-sma10.csv")
+    old_csv = csv_path.read_text(encoding="utf-8")
+    assert list(csv.DictReader(old_csv.splitlines()))[0]["signal"] == "REDUCE_CANDIDATE"
+    if new_status == "FAILED":
+        scheduled._publish_unavailable_report(report.report_date, "測試來源故障")
+    else:
+        write_report(replace(report, sma10_monitor={}), tmp_path)
+    assert json.loads(json_path.read_text(encoding="utf-8"))["status"] == new_status
+    assert list(csv.DictReader(csv_path.read_text(encoding="utf-8").splitlines())) == []
+    validate_report_paths(paths, report.report_date)
+    csv_path.write_text(old_csv, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Daily 日記產物檢查失敗"):
+        validate_report_paths(paths, report.report_date)
 
 
 def test_reusing_identical_10ma_does_not_invalidate_daily_review():
