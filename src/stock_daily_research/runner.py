@@ -19,6 +19,8 @@ from dotenv import load_dotenv
 import pandas as pd
 import requests
 
+from .market_factors import attach_market_factors
+from .position_basis import merge_position, position_on_price_date
 from .config import load_config
 from .local_auth import get_or_create_local_api_token
 from .macro import OfficialMacroCalendarProvider
@@ -1003,9 +1005,7 @@ def run_daily(
                 sma10_monitor = build_sma10_monitor(
                     conn, tickers, config.settings.sma10, actual_report_date,
                     datetime.now(zone) if is_current_report else news_as_of,
-                    online=bool(fetch_valuation and not offline and is_current_report
-                                and (yahoo_finance_available or nasdaq_finance_available
-                                     or config.settings.sma10.alpha_vantage_enabled)),
+                    online=bool(fetch_valuation and not offline and is_current_report),
                     current_report=is_current_report,
                     max_workers=max_workers,
                 )
@@ -1027,6 +1027,9 @@ def run_daily(
             if is_current_report and datetime.now(zone).date() == actual_report_date:
                 generated_at = datetime.now(zone)
 
+        ticker_reports = attach_market_factors(conn, ticker_reports, datetime.now(zone) if is_current_report else news_as_of,
+                                              online=bool(fetch_valuation and is_current_report and not offline))
+        ticker_reports = [position_on_price_date(item) for item in ticker_reports]
         global_warnings = _compact_global_warnings(global_warnings)
         report_path = report_output_dir(output_dir, actual_report_date) / f"{actual_report_date.isoformat()}.html"
         preliminary_report = DailyReport(
@@ -1064,7 +1067,7 @@ def run_daily(
         post_earnings_reviews = load_post_earnings_reviews(conn, ticker_symbols)
         trade_journal = load_trade_journal_entries(conn, ticker_symbols)
         latest_tickers = {ticker.symbol: ticker for ticker in _apply_position_overrides(config.tickers, research_states)}
-        ticker_reports = [replace(item, ticker=latest_tickers[item.ticker.symbol]) for item in ticker_reports]
+        ticker_reports = [position_on_price_date(replace(item, ticker=latest_tickers[item.ticker.symbol])) for item in ticker_reports]
         preliminary_report = replace(
             preliminary_report, ticker_reports=ticker_reports, research_states=research_states,
             post_earnings_reviews=post_earnings_reviews, trade_journal=trade_journal,
@@ -1190,38 +1193,8 @@ def _apply_position_overrides(
     tickers: list[TickerConfig],
     research_states: dict[str, TickerResearchState],
 ) -> list[TickerConfig]:
-    result: list[TickerConfig] = []
-    for ticker in tickers:
-        state = research_states.get(ticker.symbol)
-        override = state.position if state else None
-        if override is None:
-            result.append(ticker)
-            continue
-        base = ticker.position
-        result.append(
-            replace(
-                ticker,
-                position=replace(
-                    base,
-                    status=override.status or base.status,
-                    shares=override.shares if override.shares is not None else base.shares,
-                    avg_cost=override.avg_cost if override.avg_cost is not None else base.avg_cost,
-                    portfolio_weight=(
-                        override.portfolio_weight
-                        if override.portfolio_weight is not None
-                        else base.portfolio_weight
-                    ),
-                    position_size=(
-                        override.position_size
-                        if override.position_size is not None
-                        else base.position_size
-                    ),
-                    stop_loss=override.stop_loss if override.stop_loss is not None else base.stop_loss,
-                    sector=override.sector or base.sector,
-                ),
-            )
-        )
-    return result
+    return [merge_position(ticker, research_states[ticker.symbol].position if ticker.symbol in research_states else None)
+            for ticker in tickers]
 
 
 def _fetch_all_tickers(
@@ -1497,7 +1470,7 @@ def _cached_taiwan_quote_history(
             continue
         metrics = snapshot.metrics
         dates, closes, volumes = (metrics.get(key) for key in ("chart_dates_60", "chart_close_60", "chart_volume_60"))
-        if (metrics.get("technical_history_version") != TECHNICAL_HISTORY_VERSION
+        if (metrics.get("technical_history_version") not in (4, TECHNICAL_HISTORY_VERSION)
                 or not all(isinstance(values, list) for values in (dates, closes, volumes))
                 or len(dates) != len(closes) or len(dates) != len(volumes)):
             continue

@@ -23,6 +23,7 @@ from .models import (
     PositionConfig,
     ResearchDefaults,
     Sma10Settings,
+    StockSplit,
     TickerConfig,
     TelegramSettings,
     TrustedXAccount,
@@ -243,6 +244,7 @@ def _load_ticker(index: int, data: dict[str, Any]) -> TickerConfig:
         trusted_news_domains=[str(value).lower() for value in data.get("trusted_news_domains", [])],
         trusted_x_accounts=[_load_x_account(index, idx, account) for idx, account in enumerate(data.get("trusted_x_accounts", []))],
         position=_load_position(data.get("position", {})),
+        stock_splits=_load_splits(data.get("stock_splits", [])),
         plan=_load_plan(data.get("plan", {})),
         research=_load_research_defaults(data.get("research", {})),
         related_symbols=[str(value).upper() for value in data.get("related_symbols", [])],
@@ -271,7 +273,22 @@ def _load_position(data: dict[str, Any]) -> PositionConfig:
         position_size=_optional_float(data.get("position_size")),
         stop_loss=_optional_float(data.get("stop_loss")),
         sector=str(data.get("sector", "") or ""),
+        basis_date=_optional_date(data.get("basis_date")),
     )
+
+
+def _load_splits(records: list[dict]) -> tuple[StockSplit, ...]:
+    splits = []
+    for record in records:
+        day = _optional_date(record["first_session"])
+        ratio = float(record["ratio"])
+        source = str(record["source"])
+        if not day or not math.isfinite(ratio) or ratio <= 0 or not source.startswith("https://"):
+            raise ValueError("stock_splits 需要交易日、正數比例及公告來源")
+        splits.append(StockSplit(day, ratio, source))
+    if len({event.first_session for event in splits}) != len(splits):
+        raise ValueError("stock_splits 有重複的交易日")
+    return tuple(sorted(splits, key=lambda event: event.first_session))
 
 
 def _load_research_defaults(data: dict[str, Any]) -> ResearchDefaults:
@@ -289,7 +306,11 @@ def _load_research_defaults(data: dict[str, Any]) -> ResearchDefaults:
 
 
 def _load_portfolio_settings(data: dict[str, Any]) -> PortfolioSettings:
+    correlated_limit = float(data.get("max_correlated_weight", 25))
+    if not 0 < correlated_limit <= 100:
+        raise ValueError("max_correlated_weight must be greater than 0 and at most 100")
     return PortfolioSettings(
+        max_correlated_weight=correlated_limit,
         total_value=_optional_float(data.get("total_value")),
         addable_cash=_optional_float(data.get("addable_cash")),
         max_sector_weight=_optional_float(data.get("max_sector_weight")),

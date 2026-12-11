@@ -1,5 +1,7 @@
 settings:
   report_timezone: Asia/Taipei
+  portfolio:
+    max_correlated_weight: 25
   news:
     lookback_days: 3
     max_articles_per_ticker: 8

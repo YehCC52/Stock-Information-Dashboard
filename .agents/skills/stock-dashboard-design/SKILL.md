@@ -103,3 +103,7 @@ If it fails the gate, improve background validation, evidence text, or an existi
 - US, Taiwan, and crypto views show only their own scoped content.
 - Desktop and mobile layouts have no overlap, clipped labels, or page-level overflow.
 - The new UI makes the next action clearer without increasing the number of concepts the user must learn.
+
+## 每日首頁
+
+首頁以市場切換連動資料健康、今日行動清單、組合曝險與持股總覽。相同標的的處理理由合併，管線紀錄及損益明細預設收合。三種寬度都要實際切換市場並展開明細。

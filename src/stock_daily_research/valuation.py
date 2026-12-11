@@ -14,6 +14,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 
+from .market_sessions import PRICE_BREAK_PCT
 from .models import EarningsDate, TickerConfig, ValuationSnapshot
 from .period_contract import (
     NASDAQ_REPORTED_MAX_AGE_MONTHS, NASDAQ_REPORTED_PERIODS, PERIOD_SCHEMA_VERSION,
@@ -66,10 +67,10 @@ _NASDAQ_REQUEST_LOCK = Lock()
 _nasdaq_last_request_at = 0.0
 _COINBASE_REQUEST_LOCK = Lock()
 _coinbase_last_request_at = 0.0
-TECHNICAL_HISTORY_VERSION = 4
+TECHNICAL_HISTORY_VERSION = 5
 TECHNICAL_HISTORY_PERIOD = "2y"
 MOVING_AVERAGE_PERIODS = (5, 10, 20, 60, 120, 200, 240)
-PRICE_REGIME_RESET_PCT = 50.0
+
 
 
 YFINANCE_FIELD_MAP = {
@@ -1213,7 +1214,7 @@ def _latest_technical_history_regime(hist: Any) -> tuple[Any, dict[str, Any]]:
         if previous in (None, 0) or current is None:
             continue
         change_pct = (current - previous) / previous * 100.0
-        if abs(change_pct) >= PRICE_REGIME_RESET_PCT:
+        if abs(current - previous) * 100 >= previous * PRICE_BREAK_PCT:
             reset_position = index
             reset_change = change_pct
 

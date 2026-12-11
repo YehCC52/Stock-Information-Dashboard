@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 import requests
 import yaml
 
+from stock_daily_research.market_sessions import latest_completed_session_day
 from stock_daily_research.report import (
     ReportPaths, render_sma10_artifacts, report_output_dir, validate_report_paths, write_report_artifacts,
 )
@@ -349,8 +350,11 @@ def _completed_for_morning_window(status: dict[str, object], report_date: date) 
         completed = completed.astimezone(TIMEZONE)
     except (ValueError, TypeError):
         return False
-    morning = now.replace(hour=8, minute=0, second=0, microsecond=0)
-    window = morning if now >= morning else now.replace(hour=0, minute=0, second=0, microsecond=0)
+    slots = [(0, 0), (8, 0)]
+    if latest_completed_session_day("us", now) == report_date - timedelta(days=1):
+        slots.extend(((5, 30), (7, 0)))
+    window = max(stamp for hour, minute in slots
+                 if (stamp := now.replace(hour=hour, minute=minute, second=0, microsecond=0)) <= now)
     return completed.date() == report_date and window <= completed <= now
 
 

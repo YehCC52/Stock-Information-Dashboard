@@ -626,3 +626,101 @@ def test_price_chart_svg_and_html_workflow_are_rendered() -> None:
     assert 'version: 2' in html
     assert '"fill_id": "nvda-html-buy"' in html
     assert '"current_stop": 97.0' in html
+
+
+def test_estimated_stop_preserves_position_and_counts_gap_stress():
+    from dataclasses import replace
+
+    position = PositionConfig(status="holding", shares=10, avg_cost=100)
+    item = _item(closes=[100.0] * 59 + [101.0], position=position)
+    for atr, ma20, expected, label in [(2, 95, 96, "進場均價"), (None, 95, 95, "20MA"), (None, 105, 92, "60MA")]:
+        metrics = {**item.valuation.metrics, "atr_20": atr, "sma_20": ma20, "sma_60": 92}
+        tr = replace(item, valuation=replace(item.valuation, metrics=metrics))
+        risk = portfolio_risk_overview(_report([tr]))
+        row = risk["currencies"][0]
+        assert risk["estimated_stops"][0]["stop"] == expected
+        assert label in risk["estimated_stops"][0]["basis"]
+        assert row["open_risk"] == (101 - expected) * 10
+        assert row["stress_risk"] == pytest.approx(row["open_risk"] + 30.3)
+        assert row["with_stop"] == 0 and not risk["missing_stops"]
+        assert tr.ticker.position.stop_loss is None
+
+    metrics = {**metrics, "sma_60": None}
+    incomplete = replace(item, valuation=replace(item.valuation, metrics=metrics))
+    report = _report([incomplete], settings=AppSettings(portfolio=PortfolioSettings(risk_budget_by_currency={"USD":1000})))
+    risk = portfolio_risk_overview(report)
+    assert risk["market_summaries"]["us"]["risk_complete"] is False
+    assert risk["currencies"][0]["remaining_budget"] is None
+    assert right_side_execution_plan(report, incomplete)["risk_available"] is None
+
+
+def test_correlation_limit_is_strict_and_market_scoped(monkeypatch):
+    import stock_daily_research.report as engine
+
+    a = _item("A", closes=[100 + i % 3 for i in range(60)], position=PositionConfig(status="holding", shares=2, avg_cost=100))
+    b = _item("B", closes=[200 + 2*(i % 3) for i in range(60)])
+    tw = _item("T.TW", market="twse", currency="TWD", position=PositionConfig(status="holding", shares=80))
+    report = _report([a, b, tw])
+    monkeypatch.setattr(engine, "_pearson_correlation", lambda *_: .85)
+    assert not portfolio_risk_overview(report, candidate=b)["correlation_groups"]
+    monkeypatch.setattr(engine, "_pearson_correlation", lambda *_: .85001)
+    group, = portfolio_risk_overview(report, candidate=b)["correlation_groups"]
+    assert group["symbols"] == ["A", "B"] and group["weight"] == 100
+    assert group["limit"] == 25 and group["remaining"] == 0
+    gate = next(g for g in right_side_execution_plan(report, b)["gates"] if g["key"] == "correlation")
+    assert not gate["passed"]
+
+
+def test_documented_split_conserves_cost_and_handles_legacy_and_dated_overrides():
+    from dataclasses import replace
+    from stock_daily_research.models import StockSplit
+    from stock_daily_research.position_basis import merge_position, position_on_date
+
+    ticker = TickerConfig(
+        symbol="SNDK", company_name="Sandisk", market="us",
+        position=PositionConfig(status="holding", shares=0.25, avg_cost=800,
+                                stop_loss=720, basis_date=date(2026, 9, 28)),
+        stock_splits=(StockSplit(date(2026, 11, 20), 8, "fixture"),),
+    )
+    before = position_on_date(ticker, date(2026, 11, 19)).position
+    after = position_on_date(ticker, date(2026, 11, 20))
+    assert (before.shares, before.avg_cost) == (0.25, 800)
+    assert (after.position.shares, after.position.avg_cost) == (2, 100)
+    assert after.position.stop_loss == 90
+    assert before.shares * before.avg_cost == pytest.approx(after.position.shares * after.position.avg_cost)
+    assert position_on_date(after, date(2026, 12, 10)).position == after.position
+    legacy = replace(before, basis_date=None)
+    assert position_on_date(merge_position(ticker, legacy), date(2026,12,10)).position == after.position
+    unknown = position_on_date(merge_position(ticker, replace(legacy, shares=0.7)), date(2026,12,10))
+    assert unknown.position.avg_cost is None and unknown.position.shares is None
+    edited = merge_position(ticker, PositionConfig(status="holding", shares=3, basis_date=date(2026,12,9)))
+    assert (edited.position.shares, edited.position.avg_cost) == (3, 100)
+    assert position_on_date(edited, date(2026,12,8)).position.shares is None
+
+
+def test_correlation_capacity_deducts_pending_value_without_recounting_open_shares():
+    prices = [100 + index % 2 for index in range(61)]
+    a = _item("A", closes=prices, position=PositionConfig(status="holding", shares=10, avg_cost=100))
+    b = _item("B", closes=[2 * p for p in prices])
+    other = _item("C", closes=[100.0] * 61, position=PositionConfig(status="holding", shares=90, avg_cost=100))
+    trades = [
+        TradeJournalEntry(trade_id="existing", ticker="A", status="open", entry_price=100, shares=4, current_stop=95),
+        TradeJournalEntry(trade_id="planned", ticker="B", status="planned", entry_price=200, shares=5, initial_stop=190),
+    ]
+    risk = portfolio_risk_overview(_report([a, b, other], trade_journal=trades), candidate=b)
+    group, = risk["correlation_groups"]
+    assert group["symbols"] == ["A", "B"]
+    assert risk["currencies"][0]["market_value"] == 10_000
+    assert group["weight"] == 20 and group["remaining"] == 500
+
+
+def test_old_indicator_cache_with_unrecognized_break_blocks_sizing():
+    from stock_daily_research.market_sessions import execution_price_integrity
+    from stock_daily_research.report import price_regime_status
+
+    item = _item(closes=[100.0]*35 + [60.0]*25)
+    report = _report([item])
+    assert price_regime_status(item)["ready"] is False
+    assert not execution_price_integrity(report, item)["passed"]
+    plan = right_side_execution_plan(report, item)
+    assert plan is None or plan["max_units"] is None

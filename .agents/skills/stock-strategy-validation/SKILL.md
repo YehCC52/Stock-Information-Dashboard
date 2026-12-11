@@ -106,3 +106,7 @@ Otherwise keep it as background evidence or omit it.
 - Per-market rank counts and ordering are deterministic.
 - Historical validation has no lookahead and reports pending/unavailable correctly.
 - The report communicates evidence and limitations without adding unnecessary visible complexity.
+
+## 組合風險
+
+估算停損先採進場均價減兩倍 ATR，再用低於參考價的 20MA 或 60MA。已存停損優先。測試同市場至少 20 組對齊日報酬、相關係數高於 0.85 的相連群組，核對群組已用額度與規劃訂單。單日漲跌達 40% 或部位計價日不明時，核對風控是否暫停。

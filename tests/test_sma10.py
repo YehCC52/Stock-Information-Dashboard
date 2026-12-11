@@ -609,3 +609,11 @@ tickers:
     config.write_text(config.read_text().replace("  - symbol: GOOGL", "  - symbol: GOOGL\n    market: twse"), encoding="utf-8")
     with pytest.raises(ValueError, match="USD US ticker"):
         load_config(config)
+
+
+@pytest.mark.parametrize("last", [60, 140])
+def test_equal_or_greater_forty_percent_jump_pauses_even_when_sources_agree(last):
+    bars = _bars([100] * 70 + [last])
+    row = assess_sources("AAOI", date(2026,12,3), _sources(bars), Sma10Settings())
+    assert row["quality"] == "CORPORATE_ACTION_UNRESOLVED"
+    assert row["signal"] == "SIGNAL_UNAVAILABLE" and not row["is_new_event"]

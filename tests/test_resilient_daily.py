@@ -681,3 +681,23 @@ def test_missing_rsi_and_watchlist_change_keep_same_session_report_in_refresh_qu
     assert not module._refresh_is_degraded(at.date())
     module.CONFIG_PATH.write_text(config + "- symbol: 0050.TW\n  company_name: 元大台灣50\n", encoding="utf-8")
     assert module._refresh_is_degraded(at.date())
+
+
+@pytest.mark.parametrize(("now", "last", "complete"), [
+    ("2026-12-11T05:29", "2026-12-11T01:00", True),
+    ("2026-12-11T05:30", "2026-12-11T01:00", False),
+    ("2026-12-11T06:00", "2026-12-11T05:35", True),
+    ("2026-12-11T07:00", "2026-12-11T05:35", False),
+    ("2026-12-11T07:10", "2026-12-11T07:05", True),
+    ("2026-12-11T08:00", "2026-12-11T07:05", False),
+    ("2026-12-26T07:00", "2026-12-26T01:00", True),
+])
+def test_post_us_close_retry_and_holiday(tmp_path, monkeypatch, now, last, complete):
+    module = _load_script(tmp_path)
+    instant = datetime.fromisoformat(now).replace(tzinfo=module.TIMEZONE)
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz)
+    monkeypatch.setattr(module, "datetime", Clock)
+    assert module._completed_for_morning_window({"updated_at":last + ":00+08:00"}, instant.date()) is complete

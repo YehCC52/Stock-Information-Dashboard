@@ -42,3 +42,7 @@ python run_daily.py --db /tmp/research-state-check.sqlite3 --export-research-sta
 以臨時 SQLite 執行 `tests/test_storage.py`、`tests/test_api_server.py`、`tests/test_local_auth.py`，並依欄位加入 `tests/test_integrity_regressions.py`／`tests/test_trading_workflow.py`。涵蓋未編輯、明確清空、重複 Save、review metadata、兩個 connection 競爭，以及 export/import roundtrip。
 
 瀏覽器儲存相關變更也需實際點擊 Save 並核對 payload 與重新載入結果；使用隔離資料庫和測試資料。報表變更依 AGENTS.md 完成整體驗收。回報修正層、驗證結果，以及是否實際修改使用者資料。
+
+## 讀取與版本衝突
+
+GET /api/research-state 回傳資料與 revision。報表以 If-Match 提交修改的欄位，遇 409 保留草稿。用隔離資料庫驗證跨視窗讀回、清空欄位、檢視日期及交易紀錄。遇拆股時以持倉計價日核對股數與均價。Mac 登入服務由 scripts/register_research_api_macos.sh 安裝。

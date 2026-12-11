@@ -41,3 +41,7 @@ node scripts/verify_report_browser.cjs --manifest output/report-acceptance/manif
 - 驗證 US／Taiwan／crypto 與 1440／760／480px；檢查實際數值、市場隔離、收合、主題、列印與 overflow。沿用 `--prove-oracle` 刻意錯誤攔截，避免驗收器只驗證自己。
 
 回報執行指令、退出結果、證據路徑與未完成層。區分「程式驗收通過」和「正式來源數據已核對」，不將其中之一推論為另一個。
+
+## 每日工作流程
+
+以實際 DOM 操作驗證三層首頁、各市場持股明細、兩份草稿之間的 SQLite 讀寫及舊檢視日期。正式報表另外核對 15 檔美股與五檔優先股、BTC/ETH 的來源與時點，以及有公司行動的持股成本。

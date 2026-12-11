@@ -174,7 +174,7 @@ def test_render_html_report_includes_visual_sections() -> None:
     assert "map-market-panel" in output
     assert "總經風險儀表" in output
     assert "資料品質" in output
-    assert "全域警示" in output
+    assert "資料來源與管線紀錄" in output
     assert "盤前公布財報" in output
     assert "FOMC 利率決策" in output
     assert "估值快照" in output
@@ -212,8 +212,9 @@ def test_render_html_report_embeds_local_api_credential_only_when_supplied() -> 
 
     output = render_html_report(_sample_report(), local_api_token=token)
 
-    assert f'var localApiToken = "{token}";' in output
-    assert '"X-Stock-Daily-Token": localApiToken' in output
+    assert f'const token = "{token}";' in output
+    assert '"X-Stock-Daily-Token":token' in output
+    assert token not in render_html_report(_sample_report())
 
 
 def test_render_html_report_shows_forward_eps_and_attributed_targets() -> None:
@@ -451,7 +452,8 @@ def test_render_html_report_includes_interactive_dashboard_controls() -> None:
     assert '"#changes-30d .change-item"' in output
     assert '"#rule-alerts .alert-item"' in output
     assert '"#data-quality tbody tr"' in output
-    assert 'allHoldingsMatch' in output
+    assert 'class="section my-book-section" data-funnel-market="us"' in output
+    assert 'class="section my-book-section" data-funnel-market="taiwan"' in output
     assert 'market-summary-macro' in output
     assert 'class="morning-tile" data-market="us" href="#ticker-nvda"' in output
     assert "element.matches('a[href^="#ticker-"]')" in output
@@ -2888,7 +2890,7 @@ def test_rule_alerts_and_priority_items_surface_risk_workflow() -> None:
     assert "earnings 6天後" in alerts[0]["title"]
     assert "stretched valuation" in alerts[0]["title"]
     assert "Trailing P/E 130" in alerts[0]["detail"]
-    assert "no trusted news" in alerts[0]["title"]
+    assert "no trusted news" not in alerts[0]["title"]
     assert priorities
 
 
@@ -2910,7 +2912,7 @@ def test_rule_alerts_surface_stop_loss_distance() -> None:
                     ticker="NVDA",
                     as_of_date=today,
                     source="yfinance",
-                    metrics={"last_close": 101.0},
+                    metrics={"last_close": 101.0, "price_history_as_of_date": "2026-04-27", "price_basis": "completed_daily_close"},
                     retrieved_at=datetime(2026, 4, 28, tzinfo=timezone.utc),
                 ),
                 earnings=None,
@@ -2990,9 +2992,8 @@ def test_rsi_helpers_and_alerts_surface_technical_extremes() -> None:
     assert rsi_label(78.0) == "Overbought"
     alerts = rule_alerts(report)
     assert len(alerts) == 1
-    assert "overbought technicals" in alerts[0]["title"]
-    assert "RSI 14 78" in alerts[0]["detail"]
-    assert "-3.00% from 52W high" in alerts[0]["detail"]
+    assert alerts[0]["title"] == "ARM: stretched valuation"
+    assert "RSI" not in alerts[0]["detail"]
 
 
 def test_card_state_classifies_by_urgency() -> None:
@@ -3019,13 +3020,13 @@ def test_card_state_classifies_by_urgency() -> None:
     )
     assert card_state(quiet, today) == "quiet"
 
-    # Warn: has data warnings
+    # Pipeline warnings stay in the quality panel
     warn = TickerReport(
         ticker=TickerConfig(symbol="Y", company_name="Y"),
         articles=[], x_signals=[], valuation=None, earnings=None,
         warnings=["Valuation fetch failed"],
     )
-    assert card_state(warn, today) == "warn"
+    assert card_state(warn, today) == "quiet"
 
 
 def test_card_state_earnings_tomorrow_is_warm_not_hot() -> None:
@@ -4765,7 +4766,7 @@ def test_score_history_snapshot_records_dimensions_and_rule_versions() -> None:
     assert snapshot["health_score"] is not None
     assert snapshot["health_trend_score"] is not None
     assert snapshot["health_coverage"] >= 3
-    assert snapshot["health_rule_version"] == "health-v1"
+    assert snapshot["health_rule_version"] == "health-v2"
     assert snapshot["right_side_score"] is not None
     assert snapshot["right_side_rule_version"] == "right-side-v1"
 
@@ -5172,7 +5173,7 @@ def test_taiwan_market_pulse_view_uses_whole_market_history_and_stays_scoped() -
     assert 'id="taiwan-market-context"' not in render_html_report(us_only)
 
 
-def test_global_warnings_show_a_compact_preview_with_remaining_details() -> None:
+def test_pipeline_diagnostics_are_collapsed_once_in_health_gate() -> None:
     report = DailyReport(
         report_date=date(2026, 8, 25),
         generated_at=datetime(2026, 8, 25, 8, 0, tzinfo=timezone.utc),
@@ -5181,9 +5182,7 @@ def test_global_warnings_show_a_compact_preview_with_remaining_details() -> None
     )
 
     html = render_html_report(report)
-    warning_section = html.split('<section id="global-warnings"', 1)[1].split("</section>", 1)[0]
-
-    assert "全域警示 <span class=\"count\">(4)</span>" in warning_section
-    assert "查看其餘 2 項系統警示" in warning_section
-    assert "<details" in warning_section
+    assert html.count('id="global-warnings"') == 1
+    warning_section = html.split('<details id="global-warnings">', 1)[1].split("</details>", 1)[0]
+    assert "資料來源與管線紀錄（4）" in warning_section
     assert warning_section.count("<li>") == 4

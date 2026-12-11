@@ -26,6 +26,14 @@ const bucket = value => ['twse', 'tpex'].includes(value) ? 'taiwan' : value;
 const clean = value => value.replace(/\s+/g, ' ').trim();
 
 async function verifyRows(page, expected, market) {
+  const funnel = await page.evaluate(() => Array.from(document.querySelectorAll(
+    '#data-health-gate, #daily-summary, #portfolio-overview')).map(el => el.id));
+  assert.deepEqual(funnel, ['data-health-gate','daily-summary','portfolio-overview']);
+  assert.equal(await page.locator('[data-funnel-market]:visible:not([data-funnel-market="'+market+'"])').count(), 0);
+  const queue = page.locator('#daily-summary [data-funnel-market="'+market+'"]');
+  assert.equal(await queue.getAttribute('hidden'), null);
+  const queuedSymbols = await queue.locator('li a').allTextContents();
+  assert.equal(new Set(queuedSymbols).size, queuedSymbols.length, 'a ticker should occur once in the action queue');
   const actual = await page.locator('#valuation-rows tr:visible').evaluateAll(rows => rows.map(row => ({
     symbol: row.dataset.symbol, market: row.dataset.market, delta: row.dataset.earningsDays,
     price: row.cells[1].textContent.trim(),
@@ -119,17 +127,23 @@ async function verifySma10(page, testCase) {
     page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
     // Static reports must work without a network or a local save server.
     await page.route(/^https?:/, route => route.abort());
-    let savedPayload;
-    await page.route('http://127.0.0.1:8765/api/save-research-state', async route => {
-      const headers = {'Access-Control-Allow-Origin':'null',
-        'Access-Control-Allow-Methods':'POST, OPTIONS',
-        'Access-Control-Allow-Headers':'Content-Type, X-Stock-Daily-Token'};
-      if (route.request().method() !== 'OPTIONS') savedPayload = route.request().postDataJSON();
-      const review_metadata = {};
-      for (const [symbol, row] of Object.entries(savedPayload?.research_state?.tickers || {})) {
-        review_metadata[symbol] = {review_status:row.review_status, last_reviewed_at:row.last_reviewed_at};
+    let savedPayload, remote, revision;
+    await page.route('http://127.0.0.1:8765/api/**', async route => {
+      const req = route.request();
+      const headers = {'Access-Control-Allow-Origin':'null', 'Access-Control-Allow-Methods':'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers':'Content-Type, X-Stock-Daily-Token, If-Match'};
+      let result = {};
+      if (req.method() === 'GET') result = {research_state:remote, revision:String(revision)};
+      if (req.method() === 'POST') {
+        savedPayload = req.postDataJSON();
+        assert.equal(req.headers()['if-match'], String(revision));
+        assert.ok(savedPayload.partial);
+        for (const [symbol, changes] of Object.entries(savedPayload.research_state.tickers)) {
+          Object.assign(remote.tickers[symbol], changes);
+        }
+        result = {revision:String(++revision)};
       }
-      await route.fulfill({status:200, headers, contentType:'application/json', body:JSON.stringify({message:'test save complete', review_metadata})});
+      await route.fulfill({status:200, headers, contentType:'application/json', body:JSON.stringify(result)});
     });
     for (const testCase of manifest.cases) {
       await page.clock.setFixedTime(new Date(testCase.at));
@@ -173,11 +187,24 @@ async function verifySma10(page, testCase) {
       await page.emulateMedia({media:'screen'});
       const review = await page.evaluate(() => window.__serverResearch.AAPL);
       assert.ok(review.last_reviewed_at, 'fixture must carry an existing review timestamp');
+      remote = await page.evaluate(() => JSON.parse(JSON.stringify(window.__researchSeed)));
+      revision = 1;
       savedPayload = null;
+      const note = page.locator('textarea[data-note="AAPL"]');
+      await note.evaluate(el => { for (let p=el.parentElement; p; p=p.parentElement) if (p.tagName==='DETAILS') p.open=true; });
+      const edited = '驗收草稿 ' + testCase.id;
+      await note.fill(edited);
       await page.locator('#save-to-db').click();
-      await page.waitForFunction(() => document.querySelector('#save-status').textContent === 'test save complete');
-      assert.equal(savedPayload.research_state.tickers.AAPL.last_reviewed_at, review.last_reviewed_at);
-      assert.equal(savedPayload.research_state.tickers.AAPL.review_status, review.review_status);
+      await page.waitForFunction(() => window.__serverResearch?.AAPL?.note?.startsWith('驗收草稿') &&
+        document.querySelector('#save-status').textContent === '已同步 SQLite');
+      assert.deepEqual(savedPayload.research_state.tickers, {AAPL:{note:edited}});
+      assert.equal(remote.tickers.AAPL.last_reviewed_at, review.last_reviewed_at);
+      assert.equal(remote.tickers.AAPL.review_status, review.review_status);
+      remote.tickers.AAPL.note = '另一視窗已儲存 ' + testCase.id;
+      revision++;
+      await page.locator('#read-from-db').click();
+      await page.waitForFunction(() => window.__serverResearch?.AAPL?.note?.startsWith('另一視窗已儲存'));
+      assert.equal(await note.inputValue(), remote.tickers.AAPL.note);
       console.log('PASS', testCase.id, 'exact values, all markets/widths, sort, collapse, themes, print, save metadata');
     }
     let safetyChecks = 0;

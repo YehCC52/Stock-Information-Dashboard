@@ -175,6 +175,10 @@ The five-dimension diagnostic and strategy screener live in `report.py`.
 - Penalize unstable or negative EPS before rewarding large projected EPS growth.
 - Do not let a missing fundamental dimension punish ETFs or crypto.
 - A strategy match is a candidate for review, not a buy/sell instruction.
+- Keep the three top sections in this order: per-market data health, deduplicated actions, and market-scoped portfolio risk/holdings. Keep pipeline diagnostics in the health details.
+- Taiwan company fundamentals use the dated TWSE/TPEx monthly revenue changes. BTC and ETH each show their own settled funding, US spot ETF flows and global market share with observation time and source.
+- Quarantine daily moves of 40% or more in either direction. Project documented splits from a dated holding basis while conserving total cost. Structural stop estimates are for stress tests. Apply the configured correlation cap to same-market groups above 0.85 with at least 20 aligned daily returns.
+- The local research API reads authenticated snapshots and accepts versioned field patches. Exercise a stale revision, existing review metadata and an independent remote read when changing synchronization.
 - Use US 10MA and its 2% proximity flag only for holding-risk review. Keep them out of right-side entry scores, ranking, and execution gates. Reuse the existing breakout and pullback checks in the priority summary.
 - Confirm the completed session, instrument, price basis, and both sources' below-MA streak before emitting a 10MA reduction reference. Keep the 60-close coverage check independent of the signal lookback.
 - Persist a signal before evaluating future performance. Never use future data when generating a historical signal.

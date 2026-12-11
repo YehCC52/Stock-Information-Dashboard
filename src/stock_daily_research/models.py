@@ -57,6 +57,14 @@ class PositionConfig:
     position_size: float | None = None
     stop_loss: float | None = None
     sector: str = ""
+    basis_date: date | None = None
+
+
+@dataclass(frozen=True)
+class StockSplit:
+    first_session: date
+    ratio: float
+    source: str
 
 
 @dataclass(frozen=True)
@@ -67,6 +75,7 @@ class PortfolioSettings:
     max_single_weight: float | None = None
     risk_budget_by_currency: dict[str, float] = field(default_factory=dict)
     base_currency: str = "TWD"
+    max_correlated_weight: float = 25.0
 
 
 @dataclass(frozen=True)
@@ -134,6 +143,9 @@ class TickerConfig:
     plan: InvestmentPlan = field(default_factory=InvestmentPlan)
     research: ResearchDefaults = field(default_factory=ResearchDefaults)
     related_symbols: list[str] = field(default_factory=list)
+    stock_splits: tuple[StockSplit, ...] = ()
+    position_basis_note: str = ""
+    position_basis_original: PositionConfig | None = None
 
     @property
     def display_symbol(self) -> str:
@@ -658,6 +670,7 @@ class TickerReport:
     warnings: list[str] = field(default_factory=list)
     taiwan_market: TaiwanMarketSnapshot | None = None
     last_earnings: EarningsDate | None = None
+    market_factors: dict[str, dict[str, object]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

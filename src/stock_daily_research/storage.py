@@ -83,6 +83,10 @@ CREATE TABLE IF NOT EXISTS valuation_snapshots (
 
 -- Separate source observations from the selected technical result. A source
 -- correction appends a new value instead of rewriting the original evidence.
+CREATE TABLE IF NOT EXISTS market_factor_observations (
+  symbol TEXT NOT NULL, factor TEXT NOT NULL, as_of TEXT NOT NULL, retrieved_at TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (symbol, factor, as_of, retrieved_at)
+);
 CREATE TABLE IF NOT EXISTS sma10_instruments (
   instrument_id TEXT PRIMARY KEY,
   symbol TEXT NOT NULL,
@@ -2462,7 +2466,7 @@ def export_research_state_file(conn: sqlite3.Connection, path: str | Path) -> Pa
 
 
 def import_research_state_payload(
-    conn: sqlite3.Connection, payload: dict[str, Any], *, preserve_review_metadata: bool = False,
+    conn: sqlite3.Connection, payload: dict[str, Any], *, preserve_review_metadata: bool = False, commit: bool = True,
 ) -> None:
     exported = payload.get("tickers", {})
     if not isinstance(exported, dict):
@@ -2581,7 +2585,8 @@ def import_research_state_payload(
                 updated_at=_parse_datetime(row.get("updated_at")) or datetime.now(timezone.utc),
             ),
         )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def import_research_state_file(conn: sqlite3.Connection, path: str | Path) -> None:
@@ -3011,6 +3016,7 @@ def _position_payload(position: PositionConfig | None) -> dict[str, Any]:
         "position_size": position.position_size,
         "stop_loss": position.stop_loss,
         "sector": position.sector,
+        **({"basis_date": position.basis_date.isoformat()} if position.basis_date else {}),
     }
 
 
@@ -3044,6 +3050,7 @@ def _position_from_payload(value: Any) -> PositionConfig | None:
         position_size=position_size,
         stop_loss=stop_loss,
         sector=sector,
+        basis_date=_parse_date(value.get("basis_date")),
     )
 
 

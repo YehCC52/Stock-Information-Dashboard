@@ -93,3 +93,7 @@ Run provider unit tests, runner integration tests, storage tests when applicable
 - market views remain isolated;
 - unavailable assets show a clear empty state;
 - cached and fallback paths behave as documented.
+
+## 跨市場因子
+
+台股公司沿用 TWSE、TPEx 單月營收的公開年月及公告數值。BTC 與 ETH 分別保存已結算資金費率、現貨 ETF 的美元淨流量與市值占比。測試暫定總額、負值、已公布的零、過期快取與查詢時刻之後才到達的修訂。

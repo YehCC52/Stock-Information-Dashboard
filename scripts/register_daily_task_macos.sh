@@ -90,6 +90,8 @@ if ! mv -f "$TEMP_PLIST" "$PLIST_PATH" || ! /bin/launchctl bootstrap "$USER_DOMA
   exit 1
 fi
 
+"$PROJECT_ROOT/scripts/register_research_api_macos.sh"
+
 print "已安裝 $LABEL。登入時檢查，整點與半點定期檢查，休眠漏過的日曆事件於喚醒後補跑。"
 print "晨報時間 $TIME_OF_DAY。當日報表會重新核對最新交易日與資料完整性。"
 print "日誌：$LOG_DIR/launchd-daily.log"

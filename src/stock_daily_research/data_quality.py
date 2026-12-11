@@ -278,9 +278,7 @@ def confidence(
     score -= sum(penalties)
 
     metrics = item.valuation.metrics if item.valuation else {}
-    core_fields = ("last_close", "market_cap", "forward_pe")
-    if not item.ticker.has_earnings:
-        core_fields = ("last_close", "market_cap")
+    core_fields = ("last_close", "market_cap") if item.ticker.has_fundamentals else ("last_close",)
     missing = [key for key in core_fields if _as_float(metrics.get(key)) is None]
     if missing:
         score -= 10

@@ -1,0 +1,153 @@
+      const readBtn = document.getElementById("read-from-db");
+      const token = {{ local_api_token|tojson }};
+      const api = "http://127.0.0.1:8765/api/";
+      const base = {tickers: window.__serverResearch, trades: window.__serverTradeJournal};
+      const seed = window.__researchSeed;
+      const fields = {
+        tags:"tag", thesis:"thesis_state", "thesis-triggers":"thesis_trigger", "thesis-text":"thesis_text",
+        checklist:"checklist", "earnings-questions":"earnings_questions", positions:"position", "post-earnings":"post_earnings_review"
+      };
+      const plans = ["bull_case","bear_case","entry_plan","add_zone","reduce_zone","stop_loss"];
+      function stable(value) {
+        if (Array.isArray(value)) return value.map(stable);
+        if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(k => [k, stable(value[k])]));
+        return value == null || value === "" ? null : value;
+      }
+      function equal(a,b) { return JSON.stringify(stable(a)) === JSON.stringify(stable(b)); }
+      function message(value, kind) {
+        saveStatus.textContent = value;
+        saveStatus.className = "save-status " + kind;
+      }
+      function effective(snapshot) {
+        const raw = snapshot.research_state;
+        const tickers = {};
+        for (const [symbol, defaults] of Object.entries(seed.tickers)) {
+          const saved = raw.tickers[symbol] || {};
+          const row = {...defaults, ...saved};
+          row.position = Object.keys(saved.position || {}).length ? {...defaults.position,...saved.position} : defaults.position;
+          if (snapshot.positions?.[symbol]) row.position = snapshot.positions[symbol];
+          row.post_earnings_review = {...defaults.post_earnings_review,...saved.post_earnings_review};
+          tickers[symbol] = row;
+        }
+        return {tickers, trades:(raw.trades || []).filter(trade => Object.hasOwn(tickers,trade.ticker))};
+      }
+      function differences(local, remote, originalState=base) {
+        const patch = {tickers:{},trades:[]};
+        const conflicts = [];
+        for (const [sym, original] of Object.entries(originalState.tickers)) {
+          const row = local.tickers[sym];
+          if (!row) continue;
+          for (const key of Object.keys(row)) {
+            if (["ticker","review_status","last_reviewed_at"].includes(key)) continue;
+            if (equal(row[key], original[key]) || equal(row[key], remote.tickers[sym][key])) continue;
+            (patch.tickers[sym] ||= {})[key] = row[key];
+            if (!equal(original[key], remote.tickers[sym][key])) conflicts.push(sym+" "+key);
+          }
+        }
+        const a = new Map(originalState.trades.map(t => [t.trade_id,t]));
+        const b = new Map(remote.trades.map(t => [t.trade_id,t]));
+        for (const trade of local.trades) {
+          if (!base.tickers[trade.ticker] || equal(trade,a.get(trade.trade_id)) || equal(trade,b.get(trade.trade_id))) continue;
+          patch.trades.push(trade);
+          if (!equal(a.get(trade.trade_id), b.get(trade.trade_id))) conflicts.push(trade.ticker+" 交易紀錄");
+        }
+        return {patch,conflicts};
+      }
+      // Remove only this report's saved drafts. Preserve edits belonging to other symbols.
+      function rebaseDrafts(state, patch) {
+        const tracked = Object.keys(state.tickers);
+        function stored(key, fallback) {
+          try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+          catch { return fallback; }
+        }
+        function mapDraft(key, project) {
+          const storageKey = "stock-daily-draft-"+key;
+          const rec = stored(storageKey, {});
+          for (const sym of tracked) {
+            delete rec[sym];
+            const change = patch.tickers[sym];
+            if (change) {
+              const value = project(change, {...state.tickers[sym],...change});
+              if (value !== undefined) rec[sym]=value;
+            }
+          }
+          if (Object.keys(rec).length) localStorage.setItem(storageKey, JSON.stringify(rec));
+          else localStorage.removeItem(storageKey);
+        }
+        for (const [key,field] of Object.entries(fields)) mapDraft(key, change => change[field]);
+        mapDraft("notes", (c,r) => ("note" in c || "revisit_date" in c) ? {note:r.note,revisit:r.revisit_date} : undefined);
+        mapDraft("plans", (c,r) => plans.some(k => k in c) ? Object.fromEntries(plans.map(k => [k,r[k]])) : undefined);
+        const pinsKey="stock-daily-draft-pins";
+        const previousPins=stored(pinsKey, []).filter(s=>!tracked.includes(s));
+        if (previousPins.length || Object.values(patch.tickers).some(c=>"pinned" in c)) {
+          localStorage.setItem(pinsKey, JSON.stringify(previousPins.concat(tracked.filter(s=>(patch.tickers[s]?.pinned ?? state.tickers[s].pinned)))));
+        } else localStorage.removeItem(pinsKey);
+        const tradeKey="stock-daily-trade-journal";
+        const other=stored(tradeKey, []).filter(t=>!tracked.includes(t.ticker));
+        if (other.length || patch.trades.length) {
+          const merged=new Map(state.trades.concat(other,patch.trades).map(t=>[t.trade_id,t]));
+          localStorage.setItem(tradeKey,JSON.stringify(Array.from(merged.values())));
+        } else localStorage.removeItem(tradeKey);
+      }
+      async function readState() {
+        const response=await fetch(api+"research-state?"+new URLSearchParams(seed.position_dates || {}),{headers:{"X-Stock-Daily-Token":token},cache:"no-store", signal:window.AbortSignal?.timeout?.(15000)});
+        if (!response.ok) throw new Error("讀取失敗（HTTP "+response.status+"）");
+        return response.json();
+      }
+      let busy=false;
+      async function synchronize(write, automatic=false) {
+        if (busy || !token) {
+          if (!token && !automatic) message("報表缺少本機同步憑證。","is-local");
+          return;
+        }
+        busy=true; readBtn.disabled=true; saveBtn.disabled=true;
+        try {
+          const snapshot=await readState();
+          let remote=effective(snapshot);
+          const local=localSnapshot();
+          let {patch,conflicts}=differences(local,remote);
+          const dirty=Object.keys(patch.tickers).length || patch.trades.length;
+          // Automatic checks never interrupt active edits or an open trade form.
+          if (automatic && (dirty || document.activeElement?.matches("input,textarea,select"))) return;
+          if (conflicts.length) {
+            if (automatic || !confirm("其他視窗也修改了 "+conflicts.join("、")+"。"+(write?"將這些欄位存成本頁草稿？":"以資料庫版本取代這些衝突欄位？"))) {
+              message("兩處都有修改，草稿已保留。","is-local"); return;
+            }
+            if (!write) {
+              for (const conflict of conflicts) {
+                const [symbol, field] = conflict.split(" ");
+                if (field === "交易紀錄") patch.trades=patch.trades.filter(t=>t.ticker!==symbol);
+                else delete patch.tickers[symbol][field];
+              }
+            }
+          }
+          if (write && dirty) {
+            const response=await fetch(api+"save-research-state",{method:"POST",signal:window.AbortSignal?.timeout?.(15000),
+              headers:{"Content-Type":"application/json","X-Stock-Daily-Token":token,"If-Match":snapshot.revision},
+              body:JSON.stringify({partial:true,research_state:patch})});
+            if (response.status === 409) throw new Error("另一個視窗剛完成儲存，請讀取最新狀態再試一次");
+            if (!response.ok) throw new Error("儲存失敗（HTTP "+response.status+"）");
+            remote=effective(await readState());
+            patch=differences(localSnapshot(), remote, local).patch;
+          }
+          const status = write ? "已同步 SQLite" : "已讀取 SQLite 最新狀態";
+          const changed = !equal(base,remote);
+          if (!automatic || changed) {
+            rebaseDrafts(remote,patch);
+            sessionStorage.setItem(window.__researchKey,JSON.stringify({state:remote,status}));
+          }
+          message(status,"is-ok");
+          if (changed) location.reload();
+        } catch(e) {
+          message("保留本機草稿。"+(e.message === "Failed to fetch" ? "同步服務連線失敗。" : e.message),"is-local");
+        } finally {busy=false; readBtn.disabled=false; saveBtn.disabled=false;}
+      }
+      readBtn.addEventListener("click",()=>synchronize(false));
+      saveBtn.addEventListener("click",()=>synchronize(true));
+      try {
+        const prior=JSON.parse(sessionStorage.getItem(window.__researchKey)||"null");
+        if (prior) message(prior.status,"is-ok");
+      } catch(e) {}
+      window.addEventListener("focus",()=>{
+        if (sessionStorage.getItem(window.__researchKey)) synchronize(false,true);
+      });

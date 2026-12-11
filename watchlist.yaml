@@ -1,5 +1,7 @@
 settings:
   report_timezone: Asia/Taipei
+  portfolio:
+    max_correlated_weight: 25
   sma10:
     enabled: true
     symbols: [MU, NVDA, TSM, GOOGL, MRVL, AVGO, PLTR, SPCX, AMD, MSTR, AAOI, LITE, COHR, CRWD, TSLA]
@@ -427,8 +429,13 @@ tickers:
 
   - symbol: SNDK
     company_name: SanDisk Corporation
+    stock_splits:
+      - first_session: 2026-11-20
+        ratio: 8
+        source: https://www.sec.gov/Archives/edgar/data/2023554/000162828026075127/sndk-20261119.htm
     position:
       status: holding
+      basis_date: 2026-09-28
       shares: 0.198
       avg_cost: 1393.6
     aliases:

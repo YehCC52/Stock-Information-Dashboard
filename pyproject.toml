@@ -26,3 +26,7 @@ stock-backtest = "stock_daily_research.backtest_cli:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+
+[tool.setuptools.package-data]
+stock_daily_research = ["templates/*.j2"]

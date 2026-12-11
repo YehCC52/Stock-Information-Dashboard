@@ -10,7 +10,7 @@ This repository builds a personal daily stock research report and interactive HT
 - Markdown template: `src/stock_daily_research/templates/daily_report.md.j2`.
 - Primary config: `watchlist.yaml`; keep `watchlist.example.yaml` publishable.
 - Local state/database: `data/stock_daily.sqlite3`.
-- Generated reports: `reports/YYYY-MM-DD.md` and `reports/YYYY-MM-DD.html`.
+- Generated reports: `reports/YYYY/MM/YYYY-MM-DD.md` and `reports/YYYY/MM/YYYY-MM-DD.html`.
 
 Important modules:
 
@@ -22,6 +22,10 @@ Important modules:
 - `news.py`: trusted Google News RSS collection and deduplication.
 - `macro.py`: official/cached macro calendar collection.
 - `notify.py`: Telegram summary composition and delivery.
+
+## 每日報表與本機同步
+
+日報依市場顯示資料健康、行動清單、組合曝險。AAOI 在 15 檔美股 10MA 名單內。10MA 的狀態僅供減碼觀察。市場因子的資料來源、結構停損與相關性上限見 [README](README.md)。部署 Mac 服務用 `scripts/register_research_api_macos.sh`，驗證同步時使用測試資料庫寫入，正式資料庫可做唯讀核對。
 
 ## Common Commands
 

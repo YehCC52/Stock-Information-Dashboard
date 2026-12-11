@@ -119,6 +119,36 @@ def latest_completed_session_day(market: str, instant: datetime) -> date | None:
     return None
 
 
+PRICE_BREAK_PCT = 40.0
+
+
+def suspect_price_change(metrics):
+    """A jump can be a split, a reused symbol, or a real move requiring review."""
+    current, previous = metrics.get("last_close"), metrics.get("previous_close")
+    if all(isinstance(v, (float, int)) and not isinstance(v, bool) and isfinite(v) and v > 0
+           for v in (current, previous)):
+        if abs(current - previous) * 100 >= previous * PRICE_BREAK_PCT:
+            return (current - previous) / previous * 100
+    if metrics.get("price_regime_change_date") and metrics["price_regime_change_date"] == str(metrics.get("price_history_as_of_date", ""))[:10]:
+        return metrics.get("price_regime_change_pct")
+    return None
+
+
+def unverified_legacy_break(metrics):
+    """Older cached indicators used a 50% reset; reject newly detected breaks."""
+    version = metrics.get("technical_history_version")
+    if isinstance(version, (int, float)) and version >= 5:
+        return None
+    closes, dates = metrics.get("chart_close_60"), metrics.get("chart_dates_60")
+    if not isinstance(closes, list) or not isinstance(dates, list) or len(closes) != len(dates):
+        return None
+    for index in range(len(closes) - 1, 0, -1):
+        change = suspect_price_change({"last_close": closes[index], "previous_close": closes[index-1]})
+        if change is not None:
+            return {"date": str(dates[index]), "change_pct": change}
+    return None
+
+
 def execution_price_integrity(report, item) -> dict[str, object]:
     """A high technical score cannot make an unverified price actionable."""
     instant = report.generated_at
@@ -141,6 +171,12 @@ def execution_price_integrity(report, item) -> dict[str, object]:
     close = metrics.get("last_close")
     if isinstance(close, bool) or not isinstance(close, (int, float)) or not isfinite(close) or close <= 0:
         result["detail"] = "缺少有效收盤價，暫停操作判斷"
+        return result
+    if suspect_price_change(metrics) is not None:
+        result["detail"] = "單日變動達 40%，拆併股或證券身分待核對"
+        return result
+    if unverified_legacy_break(metrics):
+        result["detail"] = "歷史價格斷點待重算，暫停操作判斷"
         return result
     version = metrics.get("technical_history_version")
     if (metrics.get("price_basis") not in (None, "completed_daily_close")

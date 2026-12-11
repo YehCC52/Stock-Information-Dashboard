@@ -1,15 +1,21 @@
 """Local HTTP API server for saving research state from a generated report."""
 
+import hashlib
 import hmac
 import json
+import sqlite3
 import sys
 from contextlib import closing
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import urlparse
+from datetime import date
+from urllib.parse import parse_qs, urlparse
 
+from .config import load_config
+from .position_basis import merge_position, position_on_date
+from .report import position_payload
 from .local_auth import get_or_create_local_api_token
-from .storage import init_db, import_research_state_payload, load_ticker_research_states
+from .storage import init_db, import_research_state_payload, load_ticker_research_states, export_research_state_payload
 
 # Relative default kept as the documented DB location. Resolved against the
 # project root at runtime so the server doesn't silently create a fresh empty
@@ -78,15 +84,41 @@ def _local_token_allowed(candidate: str | None) -> bool:
 
 def normalize_research_state_payload(data: dict) -> dict:
     """Accept either API wrapper or export JSON shape and return storage payload."""
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object")
     raw = data.get("research_state", data)
     if not isinstance(raw, dict):
         raise ValueError("research_state must be a JSON object")
     if "tickers" in raw:
+        if not isinstance(raw["tickers"], dict) or not isinstance(raw.get("trades", []), list):
+            raise ValueError("Expected ticker mapping and trade list")
         return raw
     return {
         "version": 1,
         "tickers": raw,
     }
+
+
+def _state_version(conn):
+    state = export_research_state_payload(conn)
+    state.pop("exported_at", None)
+    canonical = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return state, hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _merge_changes(current, patch):
+    rows = {}
+    for symbol, changes in patch.get("tickers", {}).items():
+        if not isinstance(changes, dict):
+            raise ValueError("Invalid ticker changes")
+        row = {**current["tickers"].get(symbol, {}), **changes}
+        if "post_earnings_review" in changes:
+            if not isinstance(changes["post_earnings_review"], dict):
+                raise ValueError("Invalid post-earnings review")
+            row["post_earnings_review"] = {**current["tickers"].get(symbol, {}).get("post_earnings_review", {}),
+                                           **changes["post_earnings_review"]}
+        rows[symbol] = row
+    return {"tickers": rows, "trades": patch.get("trades", [])}
 
 
 class ResearchStateHandler(BaseHTTPRequestHandler):
@@ -107,6 +139,43 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         super().end_headers()
 
+    def _json(self, status, payload):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", self._cors_origin())
+        self.send_header("Vary", "Origin")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode())
+
+    def do_GET(self):
+        if urlparse(self.path).path != "/api/research-state":
+            self.send_error(404)
+            return
+        if not _origin_allowed(self.headers.get("Origin")) or not _local_token_allowed(self.headers.get("X-Stock-Daily-Token")):
+            self.send_error(403)
+            return
+        with closing(sqlite3.connect(_resolved_db_path().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("BEGIN")
+            state, revision = _state_version(conn)
+            query = parse_qs(urlparse(self.path).query)
+            projections = {}
+            states = load_ticker_research_states(conn)
+            for ticker in load_config(PROJECT_ROOT / "watchlist.yaml").tickers:
+                saved = states.get(ticker.symbol)
+                current = merge_position(ticker, saved.position if saved else None)
+                if ticker.stock_splits:
+                    if ticker.symbol not in query:
+                        continue
+                    try:
+                        price_day = date.fromisoformat(query[ticker.symbol][0])
+                    except ValueError:
+                        self._json(400, {"message": "持倉計價日無效"})
+                        return
+                    current = position_on_date(current, price_day)
+                if (saved and saved.position) or ticker.stock_splits:
+                    projections[ticker.symbol] = position_payload(current.position)
+        self._json(200, {"research_state": state, "positions": projections, "revision": revision})
+
     def do_POST(self):
         """Handle POST requests to save research state."""
         parsed_path = urlparse(self.path)
@@ -124,8 +193,8 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Access-Control-Allow-Origin", self._cors_origin())
-        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Stock-Daily-Token")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Stock-Daily-Token, If-Match")
         self.send_header("Vary", "Origin")
         self.end_headers()
 
@@ -181,9 +250,19 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
 
             # Connect to database and import
             try:
-                with closing(init_db(_resolved_db_path())) as conn:
-                    import_research_state_payload(conn, research_state, preserve_review_metadata=True)
-                    saved = load_ticker_research_states(conn, list(research_state.get("tickers", {})))
+                with closing(sqlite3.connect(_resolved_db_path(), timeout=10)) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if data.get("partial") or self.headers.get("If-Match"):
+                        current, revision = _state_version(conn)
+                        if self.headers.get("If-Match", "").strip('"') != revision:
+                            self._json(409, {"message": "資料庫已有更新，請先讀取最新狀態。"})
+                            return
+                        if data.get("partial"):
+                            research_state = _merge_changes(current, research_state)
+                    import_research_state_payload(conn, research_state, preserve_review_metadata=True, commit=False)
+                    saved = load_ticker_research_states(conn, list(research_state.get("tickers", {}))) if research_state.get("tickers") else {}
+                    _, revision = _state_version(conn)
+                    conn.commit()
 
                 # Send success response
                 self.send_response(200)
@@ -192,7 +271,7 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
                 self.end_headers()
 
                 response = {
-                    "status": "success",
+                    "status": "success", "revision": revision,
                     "message": f"Saved research state for {len(research_state.get('tickers', {}))} tickers",
                     "review_metadata": {symbol: {
                         "review_status": state.review_status,
@@ -201,6 +280,9 @@ class ResearchStateHandler(BaseHTTPRequestHandler):
                 }
                 self.wfile.write(json.dumps(response).encode("utf-8"))
 
+            except (ValueError, TypeError) as exc:
+                self.send_error(400, str(exc))
+                return
             except Exception:
                 print("[API] database update failed", file=sys.stderr)
                 self.send_error(500, "Database update failed")
@@ -221,6 +303,7 @@ def start_server(host: str = "127.0.0.1", port: int = 8765):
     """Start the API server."""
     # Create and validate the token before accepting requests. Never print it.
     get_or_create_local_api_token()
+    init_db(_resolved_db_path()).close()
     server = HTTPServer((host, port), ResearchStateHandler)
     print(f"[OK] Research State API server started at http://{host}:{port}")
     print(f"     DB: {_resolved_db_path()}")

@@ -121,11 +121,23 @@ Outputs:
 - Daily 唯一閱讀主檔：`daily/YYYY/MM/YYYY-MM-DD-daily.html` 與 `.md`。
 - SQLite database: `data/stock_daily.sqlite3`
 
+### 每日報表怎麼看
+
+1. 選擇市場，先看「資料健康」的有效收盤數與交易日。管線紀錄可展開查閱，缺少選用的 Forward P/E 不會單獨觸發警示。
+2. 「今日行動清單」按股票合併處理理由。交易規則警示涵蓋價格異常、極端估值、停損逼近及七日內財報。
+3. 「組合曝險與持股總覽」顯示當前市場的持股、停損風險及跳空壓力。展開明細可看估算依據、族群與損益。
+
+未設停損的部位先用進場均價減兩倍 ATR 估算，再依序取低於參考價的 20MA 或 60MA。估算只用於風控。跳空壓力在停損風險上加一個 ATR 或部位市值 3% 的較大值。缺少必要資料時，剩餘風險額度顯示待確認。至少 20 組同市場對齊日報酬的相關係數高於 0.85 時，系統合併相連的部位，扣除已持有與規劃訂單占用的額度。`settings.portfolio.max_correlated_weight` 預設為同市場已投資市值的 25%。
+
+單日價格變動達 ±40% 時會標記拆併股或代號沿用，並隔離價格斷點。已公告的拆併股依持倉計價日換算股數與每股成本。舊持倉若無法確定計價日，可在個股「管理」中補填。
+
+台股公司使用證交所及櫃買中心公告的單月營收 YoY、MoM，卡片標明資料月份。BTC、ETH 各自列出 OKX 已結算資金費率、Farside 美國現貨 ETF 淨流入（百萬美元）及 CoinGecko 全球市值占比。資金流尚有基金待公布或使用上次有效觀察時，卡片標明狀態。
+
 ### 美股 10MA 減碼參考
 
-`settings.sma10` 設定 15 檔美股監控名單。優先追蹤 GOOGL、CRWD、PLTR、TSLA、SPCX，報表依原有右側評分排序，並顯示突破、回檔及執行條件。10MA 僅供持倉風險與減碼觀察。收盤首次跌破時提示觀察，連續兩日跌破時提示評估減碼，第三日後持續觀察。2% 提示只表示價格接近均線。
+`settings.sma10` 設定 15 檔美股監控名單，包含 AAOI（Applied Optoelectronics）與 LITE。優先追蹤 GOOGL、CRWD、PLTR、TSLA、SPCX，報表依原有右側評分排序，並顯示突破、回檔及執行條件。10MA 僅供持倉風險與減碼觀察。收盤首次跌破時提示觀察，連續兩日跌破時提示評估減碼，第三日後持續觀察。2% 提示只表示價格接近均線。
 
-系統保留 Yahoo 與 Nasdaq 各自的來源觀察、價格日期及修正紀錄。兩個來源的收盤價須落在設定的容許差內，且對連續跌破的判定一致。交易日、證券身分、OHLCV 和拆股狀態也須通過檢查，才顯示 10MA 減碼參考。Yahoo `Close` 採拆股調整口徑。遇拆股時，只使用拆股後的完整日線。單一來源、過期、衝突或資料不足都會標示原因，並保留來源日期。線上重試會重新抓取上一輪有衝突的標的。SPCX 的 SpaceX 資料依 2026-06-12 的上市日區分。
+系統保留 Yahoo 與 Nasdaq 各自的來源觀察、價格日期及修正紀錄。兩個來源的收盤價須落在設定的容許差內，且對連續跌破的判定一致。交易日、證券身分、OHLCV 和拆股狀態也須通過檢查，才顯示 10MA 減碼參考。Yahoo `Close` 採拆股調整口徑。遇拆股時，只使用拆股後的完整日線。只取得單一有效來源時，保留具來源與交易日的收盤價，並暫停 10MA 減碼參考。過期、衝突或資料不足時顯示原因。線上重試會重新抓取上一輪有衝突的標的。SPCX 的 SpaceX 資料依 2026-06-12 的上市日區分。
 
 隨日報輸出 `reports/YYYY/MM/YYYY-MM-DD-sma10.json` 與 `-sma10.csv`，產物檢查會驗證兩個檔案屬於同一版報表。同日改發暫不可用通知或停用監控時，原有匯出會同步改為空白訊號清單。資料日是最新已完成美股交易日，每輪跌破只記一次事件。歷史重播依報表時區截點讀取行情、事件和執行紀錄。`history_sessions` 控制訊號往前計算的交易日數，雙來源覆蓋另以 60 筆收盤為驗收基準。JSON 與畫面顯示最近五個交易日的完整驗證次數。可用以下指令查詢紀錄或備份資料庫。
 
@@ -235,39 +247,15 @@ The HTML dashboard (`reports/YYYY-MM-DD.html`) is fully interactive. You can:
 
 4. **Export research state** as JSON for backup or multi-device sync
 
-### Saving Changes to Database
+### 在報表內讀寫 SQLite
 
-To save all your edits from the report directly to the database:
+台北時間 05:30、07:00 會檢查美股新收盤，08:00 再做早報更新。睡眠錯過時在喚醒後補跑。
 
-#### Step 1: Start the API Server
+Mac 上執行一次 `scripts/register_daily_task_macos.sh`，即可註冊產報排程及登入後常駐的同步服務。已安裝排程的 Mac 可單獨執行 `scripts/register_research_api_macos.sh`。其他系統可在專案環境執行 `python -m stock_daily_research.api_server`。
 
-In a terminal:
+開啟當日 HTML，在頁首按「讀取最新狀態」，即可載入資料庫裡的研究筆記、持倉與交易紀錄。編輯後按「儲存到資料庫」。只送出這次修改的欄位。另一個視窗改過同一欄時，畫面會請你選擇版本。服務暫時離線時，草稿保存在瀏覽器，重新連線即可再存。JSON 仍可作為備份。
 
-```powershell
-python -m stock_daily_research.api_server
-```
-
-Output:
-```
-[OK] Research State API server started at http://127.0.0.1:8765
-     Press Ctrl+C to stop
-```
-
-#### Step 2: Edit in the Report
-
-1. Open the HTML report (`reports/2026-06-17.html`)
-2. Make changes in the Manage panels
-3. Changes are auto-saved to browser localStorage
-
-#### Step 3: Click "Save to Database" Button
-
-- **Button location**: Top toolbar, next to export buttons
-- **Feedback**:
-  - ⏳ `💫 正在保存...` (saving...)
-  - ✅ `已成功保存到資料庫` (saved successfully)
-  - ❌ If API server is not running: `保存失敗：...`
-
-Your edits are now persisted to SQLite and will appear in tomorrow's report.
+服務限 `127.0.0.1:8765`，讀寫均驗證本機憑證。報表內的收盤價、組合壓力與市場排名是產報當下的快照。持倉編輯器會立即更新個股的本機試算，組合分析於下次產報重算。
 
 ### Alternative: Export & Import via CLI
 

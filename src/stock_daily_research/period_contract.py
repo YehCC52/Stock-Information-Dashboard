@@ -6,6 +6,7 @@ from datetime import date
 from math import isfinite
 import re
 
+from .position_basis import position_on_price_date
 from .models import DailyReport, TickerReport
 
 PERIOD_SCHEMA_VERSION = 1
@@ -109,9 +110,9 @@ def sanitize_period_metrics(metrics: dict, source: str = "", *, observed_on: dat
 
 def validated_ticker(item: TickerReport) -> TickerReport:
     if item.valuation is None:
-        return item
+        return position_on_price_date(item)
     metrics = sanitize_period_metrics(item.valuation.metrics, item.valuation.source, observed_on=item.valuation.as_of_date)
-    return replace(item, valuation=replace(item.valuation, metrics=metrics))
+    return position_on_price_date(replace(item, valuation=replace(item.valuation, metrics=metrics)))
 
 
 def validated_report(report: DailyReport) -> DailyReport:

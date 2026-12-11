@@ -274,6 +274,17 @@ def assess_sources(symbol: str, target: date, sources: dict[str, dict[str, Any]]
         base["history_sessions"] = len(bars)
         if len(bars) < 12:
             return {**base, "quality": "CORPORATE_ACTION_UNRESOLVED", "reason": "拆股後歷史不足，暫停 10MA 參考"}
+    # Start over at the last unexplained discontinuity even when both vendors
+    # repeat it. Having the same close does not establish issuer continuity.
+    for index in range(len(bars) - 1, 0, -1):
+        before, after = Decimal(str(bars[index - 1]["close"])), Decimal(str(bars[index]["close"]))
+        if abs(after - before) * 100 >= before * 40:
+            bars = bars[index:]
+            base["history_sessions"] = len(bars)
+            if len(bars) < max(settings.history_sessions + 9, HISTORY_VERIFICATION_SESSIONS):
+                return {**base, "quality": "CORPORATE_ACTION_UNRESOLVED",
+                        "reason": "單日變動達 40%，拆併股或代號沿用待核對"}
+            break
     if len(bars) < 12:
         return {**base, "quality": "INSUFFICIENT_HISTORY", "reason": "不足 12 個完整交易日"}
     # Sixty SMA states need nine earlier closes. Limit the streak calculation

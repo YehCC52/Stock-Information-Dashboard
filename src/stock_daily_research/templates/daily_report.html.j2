@@ -3815,7 +3815,7 @@
 
     }
     :root[data-expired-actions] :is(
-      #morning-actions, #daily-summary, #hero, #strategy-screener, #capital-allocation,
+      #morning-actions, #daily-summary, #daily-summary-evidence, #portfolio-heat, #hero, #strategy-screener, #capital-allocation,
       #todays-focus, #book-today, #book-impact, #rule-alerts, .execution-plan,
       .market-reading, .plan-trigger-chip, .health-diagnostic-action, .insight-row.action,
       .insight-row.score, .insight-row.technical, .right-side-check
@@ -3831,6 +3831,11 @@
       .map-market-panel { display: block; }
       .map-panel-title { display: block; }
     }
+    [data-funnel-market][hidden] { display:none !important; }
+    .daily-evidence > summary { cursor:pointer; font-weight:650; }
+    .action-queue { padding-left:1.3rem; line-height:1.7; }
+    #portfolio-overview > section { margin:12px 0 0; }
+    .tw-market-cell small { overflow-wrap:anywhere; }
   </style>
 </head>
 <body>
@@ -3846,7 +3851,8 @@
           <a class="tool-button" href="{{ report.report_date.isoformat() }}-daily.html">Daily 重點日記</a>
           <input id="quick-search" class="search-box" type="search" placeholder="搜尋代碼或公司名稱" autocomplete="off" data-i18n="label_search">
           <button id="watchlist-mode-toggle" type="button" class="tool-button" aria-pressed="false" title="只顯示釘選的股票">只看釘選</button>
-          <button id="save-to-db" type="button" class="tool-button tool-button-success" title="儲存所有變更到資料庫">💾 保存</button>
+          <button id="read-from-db" type="button" class="tool-button">讀取最新狀態</button>
+          <button id="save-to-db" type="button" class="tool-button tool-button-success" title="將修改存入本機 SQLite">儲存到資料庫</button>
           <details class="tools-menu">
             <summary class="tool-button">匯出</summary>
             <div class="tools-menu-panel">
@@ -3865,13 +3871,7 @@
         <button id="language-toggle" type="button" class="language-toggle" aria-label="Toggle language: 中文 / English" title="切換語言 / Toggle language">
           <span class="lang-label">中文</span>
         </button>
-        <div class="focus-line">
-          <span><span id="market-header-ticker-count" class="focus-num">{{ summary.ticker_count }}</span> 檔股票</span>
-          <span class="sep">|</span>
-          <span><span id="market-header-earnings-count" class="focus-num">{{ summary.earnings_soon_count }}</span> 財報 7 天內</span>
-          <span id="market-header-macro-separator" class="sep">|</span>
-          <span id="market-header-macro"><span class="focus-num">{{ summary.economic_event_count }}</span> 總經事件</span>
-        </div>
+
       </div>
     </header>
     <section id="market-workspace" class="market-workspace" aria-label="&#x5E02;&#x5834;&#x5DE5;&#x4F5C;&#x5340;">
@@ -3892,6 +3892,381 @@
         <div class="market-workspace-stat"><strong id="market-stat-attention">0</strong><span>&#x9700;&#x7559;&#x610F;</span></div>
         <div class="market-workspace-stat"><strong id="market-stat-news">0</strong><span>&#x4ECA;&#x65E5;&#x65B0;&#x805E;</span></div>
       </div>
+    </section>
+
+    <section id="data-health-gate" class="section">
+      <h2>資料健康</h2>
+      {% for market, panel in dashboard_markets.items() %}<div data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
+        <strong>{% if not panel.total %}尚無追蹤標的{% elif panel.gaps %}部分行情待確認{% else %}產報時收盤行情已確認{% endif %}</strong>
+        · 完整收盤 {{ panel.valid }}/{{ panel.total }}{% if panel.dates %} · 交易日 {{ panel.dates|join('、') }}{% endif %}
+        {% if panel.gaps %}<p>暫停操作價位與部位估算：{{ panel.gaps|join('、') }}</p>{% endif %}
+        {% if market == 'us' and sma10_view %}<p>10MA 雙來源核對 {{ sma10_view.verified_count }}/{{ sma10_view.requested_count }} · {{ sma10_view.status_label }}{% if sma10_view.single_source_count %} · 僅有單源報價 {{ sma10_view.single_source_count }} 檔{% endif %}</p>{% endif %}
+      </div>{% endfor %}
+      {% if report.warnings %}<details id="global-warnings"><summary>資料來源與管線紀錄（{{ report.warnings|length }}）</summary><ul>{% for warning in report.warnings %}<li>{{ warning|zh_text }}</li>{% endfor %}</ul></details>{% endif %}
+    </section>
+    <section id="daily-summary" class="section" aria-label="今日行動清單"><div id="morning-actions">
+      <h2>今日行動清單</h2>
+      {% for market, panel in dashboard_markets.items() %}<div data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
+        {% if panel.actions %}<ul class="action-queue">{% for action in panel.actions[:4] %}
+        <li><a href="#{{ action.symbol|ticker_anchor }}">{{ action.symbol }}</a> · {{ action.reason }}</li>{% endfor %}</ul>
+        {% if panel.actions|length > 4 %}<details><summary>其餘 {{ panel.actions|length - 4 }} 檔</summary><ul class="action-queue">{% for action in panel.actions[4:] %}
+        <li><a href="#{{ action.symbol|ticker_anchor }}">{{ action.symbol }}</a> · {{ action.reason }}</li>{% endfor %}</ul></details>{% endif %}
+        {% else %}<p>目前沒有待處理行動。</p>{% endif %}
+      </div>{% endfor %}</div>
+    </section>
+    <section id="portfolio-overview" class="section"><h2>組合曝險與持股總覽</h2>
+      {% for market, panel in dashboard_markets.items() %}<div data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
+      {% if panel.holdings %}持有 {{ panel.holdings|length }} 檔 · {{ panel.holdings|join('、') }}{% else %}此市場目前沒有登記持倉。{% endif %}</div>{% endfor %}
+    {% if portfolio_risk and (portfolio_risk.currencies or portfolio_risk.missing_stops or portfolio_risk.liquidity_alerts) %}
+    {% set heat = portfolio_risk.consolidated %}
+    <section id="portfolio-heat" class="section section-primary" aria-label="Portfolio heat">
+      <div class="portfolio-heat-head">
+        <div>
+          <h2>&#x7D44;&#x5408;&#x98A8;&#x96AA;</h2>
+          <span class="muted">&#x5148;&#x78BA;&#x8A8D;&#x5E33;&#x6236;&#x9084;&#x80FD;&#x627F;&#x53D7;&#x591A;&#x5C11;&#x98A8;&#x96AA;&#xFF0C;&#x518D;&#x770B;&#x500B;&#x80A1;&#x8A0A;&#x865F;</span>
+        </div>
+        <span id="portfolio-heat-source" class="portfolio-heat-source">
+          {% if heat.complete %}&#x5168;&#x5E02;&#x5834;&#x5DF2;&#x63DB;&#x7B97;&#x70BA; {{ heat.base_currency }}{% else %}&#x90E8;&#x5206;&#x532F;&#x7387;&#x672A;&#x53D6;&#x5F97;&#xFF0C;&#x4E0D;&#x52A0;&#x7E3D;&#x6DF7;&#x7B97;{% endif %}
+        </span>
+      </div>
+      <div class="risk-kpis">
+        <div class="risk-kpi">
+          <span class="label">&#x5DF2;&#x6301;&#x6709;&#x505C;&#x640D;&#x98A8;&#x96AA;</span>
+          <span id="portfolio-risk-open" class="value">{{ heat.base_currency }} {{ "{:,.0f}".format(heat.open_risk) if heat.complete and heat.risk_complete else "待確認" }}</span>
+          <span id="portfolio-risk-open-detail" class="detail">{% if heat.risk_pct is not none %}{{ heat.risk_pct|format_pct(sign=False) }} &#x5360;&#x5DF2;&#x63DB;&#x7B97;&#x5E02;&#x503C;{% else %}&#x4F9D;&#x6709;&#x6548;&#x505C;&#x640D;&#x8A08;&#x7B97;{% endif %}</span>
+        </div>
+        <div class="risk-kpi{% if heat.pending_risk %} alert{% endif %}">
+          <span class="label">&#x5F85;&#x57F7;&#x884C;&#x4FDD;&#x7559;&#x98A8;&#x96AA;</span>
+          <span id="portfolio-risk-pending" class="value">{{ heat.base_currency }} {{ "{:,.0f}".format(heat.pending_risk) if heat.complete and heat.risk_complete else "待確認" }}</span>
+          <span id="portfolio-risk-pending-detail" class="detail">{{ portfolio_risk.planned_count }} &#x7B46;&#x898F;&#x5283;&#x4E2D;&#x4EA4;&#x6613;</span>
+        </div>
+        <div class="risk-kpi alert">
+          <span class="label">&#x8DF3;&#x7A7A;&#x58D3;&#x529B;&#x640D;&#x5931;</span>
+          <span id="portfolio-risk-stress" class="value">{{ heat.base_currency }} {{ "{:,.0f}".format(heat.stress_risk) if heat.complete and heat.risk_complete else "待確認" }}</span>
+          <span class="detail">&#x505C;&#x640D;&#x98A8;&#x96AA;&#x52A0;&#x4E00;&#x500B; ATR &#x6216; 3% &#x7F3A;&#x53E3;</span>
+        </div>
+        <div class="risk-kpi{% if portfolio_risk.missing_stops %} alert{% endif %}">
+          <span class="label">&#x7121;&#x6CD5;&#x8A08;&#x7B97;&#x7684;&#x90E8;&#x4F4D;</span>
+          <span id="portfolio-risk-missing" class="value">{{ portfolio_risk.missing_stops|length }}</span>
+          <span class="detail">&#x672A;&#x8A2D;&#x6709;&#x6548;&#x505C;&#x640D;&#x7684;&#x6301;&#x80A1;&#x6216;&#x898F;&#x5283;</span>
+        </div>
+      </div>
+      <details class="daily-evidence"><summary>風險估算依據與群組明細</summary>
+      <div class="portfolio-risk-grid">
+        {% for risk in portfolio_risk.currencies %}
+        <div class="portfolio-risk-item{% if risk.over_budget %} alert{% endif %}" data-market="{{ risk.market }}">
+          <strong>{{ risk.currency }} · {% if risk.risk_complete %}已用 {{ "{:,.0f}".format(risk.combined_risk) }}{% else %}風險待確認{% endif %}</strong>
+          {% if risk.risk_complete %}<span>持有 {{ "{:,.0f}".format(risk.open_risk) }} · 保留 {{ "{:,.0f}".format(risk.pending_risk) }} · 壓力 {{ "{:,.0f}".format(risk.stress_risk) }}</span>{% endif %}
+          {% if risk.remaining_budget is not none %}<span>預算使用 {{ risk.budget_usage_pct|format_pct(sign=False) }} · 剩餘 {{ "{:,.0f}".format(risk.remaining_budget) }}</span>
+          {% elif risk.risk_budget is none %}<span>尚未設定 {{ risk.currency }} 風險預算</span>{% else %}<span>同幣別部位資料不足，剩餘額度待確認</span>{% endif %}
+        </div>
+        {% endfor %}
+        {% for alert in portfolio_risk.liquidity_alerts %}
+        <div class="portfolio-risk-item alert" data-market="{{ alert.market }}">
+          <strong>{{ alert.symbol }} &#x6D41;&#x52D5;&#x6027;&#x58D3;&#x529B;</strong>
+          <span>{% if alert.kind == 'planned' %}&#x898F;&#x5283;&#x8A02;&#x55AE;{% else %}&#x73FE;&#x6709;&#x90E8;&#x4F4D;{% endif %}&#x4F54; 20D ADV {{ alert.adv_pct|format_pct(sign=False) }} &middot; 10% &#x53C3;&#x8207;&#x7387;&#x9700; {{ "%.2f"|format(alert.days_to_liquidate) }} &#x65E5;</span>
+        </div>
+        {% endfor %}
+        {% for estimate in portfolio_risk.estimated_stops %}
+        <div class="portfolio-risk-item" data-market="{{ estimate.market }}"><strong>{{ estimate.symbol }} · 估算停損 {{ estimate.stop|metric_value }}</strong><span>{{ estimate.basis }} · 已納入跳空壓力{% if estimate.breached %} · 收盤已達參考價{% endif %}</span></div>{% endfor %}
+        {% for group in portfolio_risk.correlation_groups %}
+        <div class="portfolio-risk-item" data-market="{{ group.market }}"><strong>高相關族群 · {{ group.symbols|join('、') }}</strong><span>同市場曝險 {{ group.weight|format_pct(sign=False) }} / 上限 {{ group.limit|format_pct(sign=False) }} · 可增加 {{ group.currency }} {{ group.remaining|metric_value }}</span></div>{% endfor %}
+        {% for missing in portfolio_risk.missing_stops %}
+        <div class="portfolio-risk-item alert" data-market="{{ missing.market }}">
+          <strong>{{ missing.symbol }} &#x672A;&#x8A2D;&#x6709;&#x6548;&#x505C;&#x640D;</strong>
+          <span>&#x5148;&#x5B9A;&#x7FA9;&#x5931;&#x6548;&#x50F9;&#xFF0C;&#x518D;&#x589E;&#x52A0;&#x90E8;&#x4F4D;</span>
+        </div>
+        {% endfor %}
+        {% for pair in portfolio_risk.correlated_pairs[:4] %}
+        <div class="portfolio-risk-item alert" data-market="{{ pair.market }}">
+          <strong>{{ pair.left }} / {{ pair.right }} &#x76F8;&#x95DC; {{ "%.2f"|format(pair.correlation) }}</strong>
+          <span>{{ pair.sessions }} &#x500B;&#x4EA4;&#x6613;&#x65E5; &middot; &#x5408;&#x8A08;&#x6BD4;&#x91CD; {{ pair.combined_weight|format_pct(sign=False) }}</span>
+        </div>
+        {% endfor %}
+      </div>
+      </details>
+    </section>
+    {% endif %}
+
+    <details id="my-book" class="section daily-evidence"><summary>持股損益與明細</summary>
+    {% for market, panel in dashboard_markets.items() %}
+    {% set portfolio = panel.portfolio %}
+    <section class="section my-book-section" data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
+    {% if portfolio.holdings %}
+      <div class="section-header">
+        <h2>持股總覽 <span class="count">({{ portfolio.holdings|length }} 檔持股)</span></h2>
+        <span class="regime-pill" style="background:var(--info-bg);color:var(--info);" title="各持股當日漲跌幅乘以持股比重後加總">
+          今日帳面影響 {{ portfolio.total_impact_pct|format_pct }}
+        </span>
+      </div>
+
+      <div class="my-book-stats">
+        <div class="stat" title="所有持股比重加總">
+          <span class="label">已投入比重</span>
+          <span class="value">{{ portfolio.total_weight_pct|format_pct(sign=False) }}</span>
+        </div>
+        {% if portfolio.total_pl_dollar is not none %}
+        <div class="stat" title="以現價相對平均成本計算的未實現損益">
+          <span class="label">未實現損益</span>
+          <span class="value change change-{{ 'pos' if portfolio.total_pl_dollar >= 0 else 'neg' }}">${{ "{:+,.0f}".format(portfolio.total_pl_dollar) }}{% if portfolio.total_pl_pct is not none %} ({{ portfolio.total_pl_pct|format_pct }}){% endif %}</span>
+        </div>
+        {% endif %}
+        {% if portfolio.addable_cash is not none %}
+        <div class="stat" title="設定中可投入的現金">
+          <span class="label">可投入現金</span>
+          <span class="value">${{ "{:,.0f}".format(portfolio.addable_cash) }}</span>
+        </div>
+        {% endif %}
+        {% if portfolio.total_value is not none %}
+        <div class="stat" title="設定中的投資組合總值">
+          <span class="label">組合總值</span>
+          <span class="value">${{ "{:,.0f}".format(portfolio.total_value) }}</span>
+        </div>
+        {% endif %}
+        {% if portfolio.max_single_weight is not none %}
+        <div class="stat" title="單一標的持股比重上限">
+          <span class="label">單一持股上限</span>
+          <span class="value">{{ portfolio.max_single_weight|format_pct(sign=False) }}</span>
+        </div>
+        {% endif %}
+      </div>
+
+      {% if portfolio.over_concentrated %}
+      <div class="concentration-warning" role="alert">
+        <strong>集中風險</strong> — {{ portfolio.over_concentrated|length }} 檔持股超過 {{ portfolio.concentration_threshold|format_pct(sign=False) }}：
+        {% for r in portfolio.over_concentrated %}<a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }} {{ r.weight|format_pct(sign=False) }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.
+        加碼前請先檢查整體曝險。
+      </div>
+      {% endif %}
+
+      <div class="my-book-grid">
+        <div class="my-book-card winners">
+          <div class="mb-label">最大正面影響</div>
+          {% if portfolio.winners %}
+          <ul class="mb-list">
+            {% for r in portfolio.winners %}
+            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
+              <span class="mb-pct change-pos">+{{ "%.2f"|format(r.book_impact) }}%</span>
+              <span class="mb-detail">{{ "%.2f"|format(r.change_pct) }}% × {{ r.weight }}% 比重</span>
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}<div class="mb-empty">今日沒有正面貢獻持股。</div>{% endif %}
+        </div>
+
+        <div class="my-book-card losers">
+          <div class="mb-label">最大負面影響</div>
+          {% if portfolio.losers %}
+          <ul class="mb-list">
+            {% for r in portfolio.losers %}
+            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
+              <span class="mb-pct change-neg">{{ "%.2f"|format(r.book_impact) }}%</span>
+              <span class="mb-detail">{{ "%.2f"|format(r.change_pct) }}% × {{ r.weight }}% 比重</span>
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}<div class="mb-empty">今日沒有負面貢獻持股。</div>{% endif %}
+        </div>
+
+        <div class="my-book-card winners">
+          <div class="mb-label">總報酬領先</div>
+          {% if portfolio.pl_leaders %}
+          <ul class="mb-list">
+            {% for r in portfolio.pl_leaders %}
+            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
+              <span class="mb-pct change-pos">+{{ "%.1f"|format(r.pl_pct) }}%</span>
+              <span class="mb-detail">{% if r.pl_dollar is not none %}${{ "{:+,.0f}".format(r.pl_dollar) }}{% endif %}</span>
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}<div class="mb-empty">目前沒有獲利持股。</div>{% endif %}
+        </div>
+
+        <div class="my-book-card losers">
+          <div class="mb-label">總報酬落後</div>
+          {% if portfolio.pl_laggards %}
+          <ul class="mb-list">
+            {% for r in portfolio.pl_laggards %}
+            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
+              <span class="mb-pct change-neg">{{ "%.1f"|format(r.pl_pct) }}%</span>
+              <span class="mb-detail">{% if r.pl_dollar is not none %}${{ "{:+,.0f}".format(r.pl_dollar) }}{% endif %}</span>
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}<div class="mb-empty">目前沒有落後持股。</div>{% endif %}
+        </div>
+
+        <div class="my-book-card events">
+          <div class="mb-label">3 天內事件</div>
+          {% if portfolio.event_soon %}
+          <ul class="mb-list">
+            {% for r in portfolio.event_soon %}
+            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
+              <span class="mb-detail">財報{% if r.earnings_days == 0 %}今日公布{% elif r.earnings_days == 1 %}明日公布{% else %} {{ r.earnings_days }} 天後公布{% endif %} · {{ r.weight }}% 比重</span>
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}<div class="mb-empty">目前沒有近期事件。</div>{% endif %}
+        </div>
+
+        <div class="my-book-card risks">
+          <div class="mb-label">投資論點風險</div>
+          {% if portfolio.thesis_risk %}
+          <ul class="mb-list">
+            {% for r in portfolio.thesis_risk %}
+            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
+              <span class="mb-detail">{{ r.weight }}% 比重 {% if r.thesis_risk %}· 已標記{% endif %}</span>
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}<div class="mb-empty">目前沒有投資論點警示。</div>{% endif %}
+        </div>
+
+        <div class="my-book-card sectors">
+          <div class="mb-label">產業集中度</div>
+          {% if portfolio.sectors %}
+          {% for bucket in portfolio.sectors %}
+          <div class="sector-row{% if bucket.get('over_cap') %} over-cap{% endif %}" {% if bucket.get('over_cap') %}title="超過 {{ bucket.cap }}% 上限"{% endif %}>
+            <span>{{ bucket.sector|zh_text }} <span class="tickers">({{ bucket.tickers|join(', ') }})</span></span>
+            <span>{{ bucket.weight|format_pct(sign=False) }}</span>
+          </div>
+          {% endfor %}
+          {% else %}<div class="mb-empty">目前沒有產業資料。</div>{% endif %}
+        </div>
+
+        <div class="my-book-card stops">
+          <div class="mb-label">距停損 ≤ 5%</div>
+          {% if portfolio.stop_warnings %}
+          {% for w in portfolio.stop_warnings %}
+          <div class="stop-row tone-{{ w.tone }}">
+            <a href="#{{ w.symbol|ticker_anchor }}">{{ w.symbol }}</a>
+            <span class="detail">現價 ${{ "%.2f"|format(w.last) }} / 停損 ${{ "%.2f"|format(w.stop_loss) }}</span>
+            <span>{{ w.distance_pct|format_pct }}</span>
+          </div>
+          {% endfor %}
+          {% else %}<div class="mb-empty">所有持股均高於停損安全距離。</div>{% endif %}
+        </div>
+      </div>
+
+    {% else %}<p>此市場目前沒有可估算的持股損益。</p>{% endif %}
+    </section>
+    {% endfor %}
+    </details>
+    </section>
+    <nav class="toc" aria-label="Sections">
+      <a href="#morning-actions">今日行動</a>
+      <a href="#data-health-gate">資料健康</a>
+      <a href="#strategy-screener">策略選股</a>
+      <a href="#portfolio-heat">&#x7D44;&#x5408;&#x98A8;&#x96AA;</a>
+      <a href="#right-side-validation">&#x53F3;&#x5074;&#x9A57;&#x8B49;</a>
+      <a href="#trade-journal">&#x4EA4;&#x6613;&#x65E5;&#x8A8C;</a>
+      <a href="#hero">盤前快照</a>
+      <a href="#todays-focus">焦點</a>
+      {% if portfolio and portfolio.holdings %}<a href="#my-book" class="toc-pill" style="background:var(--info-bg);color:var(--info)">持股 {{ portfolio.holdings|length }}</a>{% elif book_today %}<a href="#book-today">持股</a>{% endif %}
+      {% if overextended %}<a href="#overextended" class="toc-pill">過熱 {{ overextended|length }}</a>{% endif %}
+      {% if rule_alerts %}<a href="#rule-alerts" class="toc-pill">警示 {{ rule_alerts|length }}</a>{% endif %}
+      {% if report.warnings %}<a href="#global-warnings" class="toc-pill">管線紀錄</a>{% endif %}
+      {% if data_quality.flagged %}<a href="#data-quality" class="toc-pill">資料 {{ data_quality.flagged|length }}</a>{% endif %}
+      <a href="#macro">總經</a>
+      <a href="#earnings">財報</a>
+      <a href="#news">新聞 ({{ important_news|length }})</a>
+      <a href="#valuation">估值</a>
+      <a href="#tickers">個股 ({{ report.ticker_reports|length }})</a>
+    </nav>
+
+    <section id="strategy-screener" class="section strategy-screener" aria-label="策略選股雷達">
+      <div class="strategy-screener-head">
+        <div class="strategy-screener-title">
+          <h2>策略選股雷達</h2>
+          <span class="strategy-screener-basis">{{ strategy_screener.updated_basis }}，不是盤中即時訊號</span>
+        </div>
+        <div class="strategy-screener-control">
+          <label for="strategy-screen-select">選股策略</label>
+          <select id="strategy-screen-select">
+            {% for strategy in strategy_screener.strategies %}
+            <option value="{{ strategy.key }}" data-description="{{ strategy.description }}"{% if strategy.key == strategy_screener.default_strategy %} selected{% endif %}>{{ strategy.label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+      </div>
+      <p id="strategy-screen-description" class="strategy-screen-description">
+        {% for strategy in strategy_screener.strategies %}{% if strategy.key == strategy_screener.default_strategy %}{{ strategy.description }}{% endif %}{% endfor %}
+      </p>
+      {% for strategy in strategy_screener.strategies %}
+      <div class="strategy-screen-panel" data-strategy-panel="{{ strategy.key }}"{% if strategy.key != strategy_screener.default_strategy %} hidden{% endif %}>
+        <ol class="strategy-screen-list">
+          {% for row in strategy.rows %}
+          <li class="strategy-screen-row" data-market="{{ row.market }}" data-symbol="{{ row.ticker }}">
+            <span class="strategy-rank">{{ row.rank }}</span>
+            <a class="strategy-identity" href="#{{ row.anchor }}">
+              <span class="strategy-symbol">{{ row.display_symbol }}</span>
+              <span class="strategy-company">{{ row.company }}</span>
+            </a>
+            {% set row_health_trend = score_trend(row.ticker, 'health') if strategy.key == 'overall' else None %}
+            <span class="strategy-score health-tone-{{ row.health.tone }}" title="五維健診 {{ row.health.score if row.health.score is not none else 'N/A' }}/100{% if row_health_trend %} · {{ row_health_trend.title }}{% endif %}">
+              {{ row.score }}{% if row_health_trend %}<span class="score-trend {{ row_health_trend.css_class }}" aria-label="{{ row_health_trend.title }}">{{ row_health_trend.arrow }} {{ row_health_trend.delta_label }}</span>{% endif %}
+            </span>
+            <div class="health-dimension-strip" aria-label="五維健診">
+              {% for dimension in row.health.dimensions %}
+              <span class="health-mini health-tone-{{ dimension.tone }}" title="{{ dimension.label }}：{% if dimension.score is not none %}{{ dimension.score }} 分{% else %}資料不足{% endif %}{% if dimension.evidence %} · {{ dimension.evidence|join('；') }}{% endif %}">
+                <span>{{ dimension.short_label }}</span>
+                <span class="health-mini-bar" style="--health-value: {{ dimension.score if dimension.score is not none else 0 }}%"></span>
+              </span>
+              {% endfor %}
+            </div>
+            <div class="strategy-reason">
+              {{ row.reason }}
+              <span class="strategy-action">下一步：{{ row.action }}</span>
+            </div>
+          </li>
+          {% endfor %}
+        </ol>
+        <p class="strategy-empty"{% if strategy.rows %} hidden{% endif %}>目前市場沒有符合這項條件的標的。</p>
+      </div>
+      {% endfor %}
+      {% if sma10_view %}
+      <div class="sma10-group" data-sma10-us>
+        <details>
+          <summary>五檔優先：既有右側加碼分析</summary>
+          <p class="sma10-meta">沿用既有右側評分與進場風控；10MA 不參與加碼判斷。評分僅供研究參考。</p>
+          <ol class="sma10-list">
+            {% for row in sma10_priority %}
+            <li class="sma10-row" data-sma10-priority="{{ row.symbol }}">
+              <a href="#ticker-{{ row.symbol|lower }}">{{ row.symbol }}</a>
+              <span>右側評分：{{ row.score if row.score is not none else '資料不足' }}</span>
+              <span>{{ row.status|zh_text }}{% if row.failed_gates %} · {{ row.failed_gates|join('；')|zh_text }}{% endif %}
+                {% for check in row.pathway_checks %}<br><span class="sma10-meta" data-entry-check="{{ check.key }}">{{ check.label }}：{{ check.status }}{% if check.detail %}（{{ check.detail }}）{% endif %}</span>{% endfor %}
+              </span>
+            </li>
+            {% endfor %}
+          </ol>
+        </details>
+        <details>
+          <summary>10MA 減碼參考 · {{ sma10_view.status_label }} · {% if sma10_view.verified_count %}已核對標的中 {{ sma10_view.risk_count }} 檔風險觀察{% else %}風險待確認{% endif %} · 已核對 {{ sma10_view.verified_count }}/{{ sma10_view.requested_count }}{% if sma10_view.get('history_covered_count') is not none %} · 60日覆蓋 {{ sma10_view.history_covered_count }}/{{ sma10_view.requested_count }}{% endif %}</summary>
+          <p class="sma10-meta">目標美股交易日：{{ sma10_view.target_date or '待確認' }}。僅供持倉風險觀察，不是加碼條件或自動交易指示。{% if sma10_view.get('stability') %}{% if sma10_view.stability.get('historical_unavailable') %} 歷史回放不推定當時的五日驗證狀態。{% else %} 最近五個交易日完整驗證 {{ sma10_view.stability.passed_sessions }}/5。{% endif %}{% endif %}</p>
+          <ul class="sma10-list">
+            {% for row in sma10_view.rows %}
+            <li class="sma10-row" data-sma10-symbol="{{ row.symbol }}">
+              <a href="#ticker-{{ row.symbol|lower }}">{{ row.symbol }}</a>
+              <span>
+                {% if row.get('close') is not none %}收盤 {{ '%.2f'|format(row.close) }}（{{ row.get('as_of_date', '日期待確認') }}）{% else %}收盤資料不足{% endif %}
+                {% if row.get('sma10') is not none %} · 10MA {{ '%.2f'|format(row.sma10) }} · 乖離 {{ '%+.2f'|format(row.deviation_pct) }}%{% endif %}
+                {% if row.get('near_ma') %} · 接近 10MA{% endif %}
+              </span>
+              <span>{{ row.reason }} · {{ row.quality_label }}{% if row.position_status != 'holding' %} · 持倉待確認{% endif %}
+                {% if row.get('sources') %}<br><span class="sma10-meta">來源：{% for source in row.sources %}{{ source.source }}（{{ source.as_of_date }}）{% if not loop.last %}、{% endif %}{% endfor %}</span>{% endif %}
+              </span>
+            </li>
+            {% endfor %}
+          </ul>
+          <p class="sma10-meta">個股資料保留實際來源、價格口徑及日期；兩個來源未核對時不產生 10MA 減碼參考。
+            <a href="{{ report.report_date.isoformat() }}-sma10.json">資料品質 JSON</a> ·
+            <a href="{{ report.report_date.isoformat() }}-sma10.csv">下載 CSV</a>
+          </p>
+        </details>
+      </div>
+      {% endif %}
+    </section>
       {% if us_margin.visible %}
       <div id="us-margin-context" class="taiwan-margin-context us-margin-context tone-{{ us_margin.tone }}" data-market-context="us" hidden>
         <div class="taiwan-margin-heading">
@@ -4136,49 +4511,8 @@
         </div>
       </div>
       {% endif %}
-    </section>
-
-    <nav class="toc" aria-label="Sections">
-      {% if morning_actions %}<a href="#morning-actions" class="toc-pill" style="background:var(--danger-bg);color:var(--danger)">行動 {{ morning_actions|length }}</a>{% endif %}
-      <a href="#daily-summary">摘要</a>
-      <a href="#strategy-screener">策略選股</a>
-      <a href="#portfolio-heat">&#x7D44;&#x5408;&#x98A8;&#x96AA;</a>
-      <a href="#right-side-validation">&#x53F3;&#x5074;&#x9A57;&#x8B49;</a>
-      <a href="#trade-journal">&#x4EA4;&#x6613;&#x65E5;&#x8A8C;</a>
-      <a href="#hero">盤前快照</a>
-      <a href="#todays-focus">焦點</a>
-      {% if portfolio and portfolio.holdings %}<a href="#my-book" class="toc-pill" style="background:var(--info-bg);color:var(--info)">持股 {{ portfolio.holdings|length }}</a>{% elif book_today %}<a href="#book-today">持股</a>{% endif %}
-      {% if overextended %}<a href="#overextended" class="toc-pill">過熱 {{ overextended|length }}</a>{% endif %}
-      {% if rule_alerts %}<a href="#rule-alerts" class="toc-pill">警示 {{ rule_alerts|length }}</a>{% endif %}
-      {% if report.warnings %}<a href="#global-warnings" class="toc-pill">警告 {{ report.warnings|length }}</a>{% endif %}
-      {% if data_quality.flagged %}<a href="#data-quality" class="toc-pill">資料 {{ data_quality.flagged|length }}</a>{% endif %}
-      <a href="#macro">總經</a>
-      <a href="#earnings">財報</a>
-      <a href="#news">新聞 ({{ important_news|length }})</a>
-      <a href="#valuation">估值</a>
-      <a href="#tickers">個股 ({{ report.ticker_reports|length }})</a>
-    </nav>
-
-    {% if morning_actions %}
-    <section id="morning-actions" class="section morning-actions" aria-label="早盤行動">
-      <div class="section-header">
-        <h2>早盤行動 <span class="muted">— 先決定這些</span></h2>
-      </div>
-      <ul class="morning-actions-list">
-        {% for action in morning_actions %}
-        <li class="morning-action tone-{{ action.tone }}">
-          <a href="{{ action.anchor }}">
-            <span class="ma-label">{{ action.display_label }}</span>
-            <span class="ma-headline">{{ action.display_headline }}</span>
-            <span class="ma-detail">{{ action.display_detail }}</span>
-          </a>
-        </li>
-        {% endfor %}
-      </ul>
-    </section>
-    {% endif %}
-
-    <section id="daily-summary" class="section daily-summary {{ daily_summary.tone }}" aria-label="Daily summary">
+    <details class="section daily-evidence"><summary>市場摘要明細</summary>
+    <section id="daily-summary-evidence" class="section daily-summary {{ daily_summary.tone }}" aria-label="Daily summary">
       <div class="daily-summary-head">
         <h2>今日摘要</h2>
         <span id="market-summary-detail" class="daily-summary-detail">{{ daily_summary.headline }} · {{ daily_summary.detail }}</span>
@@ -4206,167 +4540,7 @@
       </div>
     </section>
 
-    <section id="strategy-screener" class="section strategy-screener" aria-label="策略選股雷達">
-      <div class="strategy-screener-head">
-        <div class="strategy-screener-title">
-          <h2>策略選股雷達</h2>
-          <span class="strategy-screener-basis">{{ strategy_screener.updated_basis }}，不是盤中即時訊號</span>
-        </div>
-        <div class="strategy-screener-control">
-          <label for="strategy-screen-select">選股策略</label>
-          <select id="strategy-screen-select">
-            {% for strategy in strategy_screener.strategies %}
-            <option value="{{ strategy.key }}" data-description="{{ strategy.description }}"{% if strategy.key == strategy_screener.default_strategy %} selected{% endif %}>{{ strategy.label }}</option>
-            {% endfor %}
-          </select>
-        </div>
-      </div>
-      <p id="strategy-screen-description" class="strategy-screen-description">
-        {% for strategy in strategy_screener.strategies %}{% if strategy.key == strategy_screener.default_strategy %}{{ strategy.description }}{% endif %}{% endfor %}
-      </p>
-      {% for strategy in strategy_screener.strategies %}
-      <div class="strategy-screen-panel" data-strategy-panel="{{ strategy.key }}"{% if strategy.key != strategy_screener.default_strategy %} hidden{% endif %}>
-        <ol class="strategy-screen-list">
-          {% for row in strategy.rows %}
-          <li class="strategy-screen-row" data-market="{{ row.market }}" data-symbol="{{ row.ticker }}">
-            <span class="strategy-rank">{{ row.rank }}</span>
-            <a class="strategy-identity" href="#{{ row.anchor }}">
-              <span class="strategy-symbol">{{ row.display_symbol }}</span>
-              <span class="strategy-company">{{ row.company }}</span>
-            </a>
-            {% set row_health_trend = score_trend(row.ticker, 'health') if strategy.key == 'overall' else None %}
-            <span class="strategy-score health-tone-{{ row.health.tone }}" title="五維健診 {{ row.health.score if row.health.score is not none else 'N/A' }}/100{% if row_health_trend %} · {{ row_health_trend.title }}{% endif %}">
-              {{ row.score }}{% if row_health_trend %}<span class="score-trend {{ row_health_trend.css_class }}" aria-label="{{ row_health_trend.title }}">{{ row_health_trend.arrow }} {{ row_health_trend.delta_label }}</span>{% endif %}
-            </span>
-            <div class="health-dimension-strip" aria-label="五維健診">
-              {% for dimension in row.health.dimensions %}
-              <span class="health-mini health-tone-{{ dimension.tone }}" title="{{ dimension.label }}：{% if dimension.score is not none %}{{ dimension.score }} 分{% else %}資料不足{% endif %}{% if dimension.evidence %} · {{ dimension.evidence|join('；') }}{% endif %}">
-                <span>{{ dimension.short_label }}</span>
-                <span class="health-mini-bar" style="--health-value: {{ dimension.score if dimension.score is not none else 0 }}%"></span>
-              </span>
-              {% endfor %}
-            </div>
-            <div class="strategy-reason">
-              {{ row.reason }}
-              <span class="strategy-action">下一步：{{ row.action }}</span>
-            </div>
-          </li>
-          {% endfor %}
-        </ol>
-        <p class="strategy-empty"{% if strategy.rows %} hidden{% endif %}>目前市場沒有符合這項條件的標的。</p>
-      </div>
-      {% endfor %}
-      {% if sma10_view %}
-      <div class="sma10-group" data-sma10-us>
-        <details>
-          <summary>五檔優先：既有右側加碼分析</summary>
-          <p class="sma10-meta">沿用既有右側評分與進場風控；10MA 不參與加碼判斷。評分僅供研究參考。</p>
-          <ol class="sma10-list">
-            {% for row in sma10_priority %}
-            <li class="sma10-row" data-sma10-priority="{{ row.symbol }}">
-              <a href="#ticker-{{ row.symbol|lower }}">{{ row.symbol }}</a>
-              <span>右側評分：{{ row.score if row.score is not none else '資料不足' }}</span>
-              <span>{{ row.status|zh_text }}{% if row.failed_gates %} · {{ row.failed_gates|join('；')|zh_text }}{% endif %}
-                {% for check in row.pathway_checks %}<br><span class="sma10-meta" data-entry-check="{{ check.key }}">{{ check.label }}：{{ check.status }}{% if check.detail %}（{{ check.detail }}）{% endif %}</span>{% endfor %}
-              </span>
-            </li>
-            {% endfor %}
-          </ol>
-        </details>
-        <details>
-          <summary>10MA 減碼參考 · {{ sma10_view.status_label }} · 風險觀察 {{ sma10_view.risk_count }} 檔 · 已核對 {{ sma10_view.verified_count }}/{{ sma10_view.requested_count }}{% if sma10_view.get('history_covered_count') is not none %} · 60日覆蓋 {{ sma10_view.history_covered_count }}/{{ sma10_view.requested_count }}{% endif %}</summary>
-          <p class="sma10-meta">目標美股交易日：{{ sma10_view.target_date or '待確認' }}。僅供持倉風險觀察，不是加碼條件或自動交易指示。{% if sma10_view.get('stability') %}{% if sma10_view.stability.get('historical_unavailable') %} 歷史回放不推定當時的五日驗證狀態。{% else %} 最近五個交易日完整驗證 {{ sma10_view.stability.passed_sessions }}/5。{% endif %}{% endif %}</p>
-          <ul class="sma10-list">
-            {% for row in sma10_view.rows %}
-            <li class="sma10-row" data-sma10-symbol="{{ row.symbol }}">
-              <a href="#ticker-{{ row.symbol|lower }}">{{ row.symbol }}</a>
-              <span>
-                {% if row.get('close') is not none %}收盤 {{ '%.2f'|format(row.close) }}（{{ row.get('as_of_date', '日期待確認') }}）{% else %}收盤資料不足{% endif %}
-                {% if row.get('sma10') is not none %} · 10MA {{ '%.2f'|format(row.sma10) }} · 乖離 {{ '%+.2f'|format(row.deviation_pct) }}%{% endif %}
-                {% if row.get('near_ma') %} · 接近 10MA{% endif %}
-              </span>
-              <span>{{ row.reason }} · {{ row.quality_label }}{% if row.position_status != 'holding' %} · 持倉待確認{% endif %}
-                {% if row.get('sources') %}<br><span class="sma10-meta">來源：{% for source in row.sources %}{{ source.source }}（{{ source.as_of_date }}）{% if not loop.last %}、{% endif %}{% endfor %}</span>{% endif %}
-              </span>
-            </li>
-            {% endfor %}
-          </ul>
-          <p class="sma10-meta">個股資料保留實際來源、價格口徑及日期；兩個來源未核對時不產生 10MA 減碼參考。
-            <a href="{{ report.report_date.isoformat() }}-sma10.json">資料品質 JSON</a> ·
-            <a href="{{ report.report_date.isoformat() }}-sma10.csv">下載 CSV</a>
-          </p>
-        </details>
-      </div>
-      {% endif %}
-    </section>
-    {% if portfolio_risk and (portfolio_risk.currencies or portfolio_risk.missing_stops or portfolio_risk.liquidity_alerts) %}
-    {% set heat = portfolio_risk.consolidated %}
-    <section id="portfolio-heat" class="section section-primary" aria-label="Portfolio heat">
-      <div class="portfolio-heat-head">
-        <div>
-          <h2>&#x7D44;&#x5408;&#x98A8;&#x96AA;</h2>
-          <span class="muted">&#x5148;&#x78BA;&#x8A8D;&#x5E33;&#x6236;&#x9084;&#x80FD;&#x627F;&#x53D7;&#x591A;&#x5C11;&#x98A8;&#x96AA;&#xFF0C;&#x518D;&#x770B;&#x500B;&#x80A1;&#x8A0A;&#x865F;</span>
-        </div>
-        <span id="portfolio-heat-source" class="portfolio-heat-source">
-          {% if heat.complete %}&#x5168;&#x5E02;&#x5834;&#x5DF2;&#x63DB;&#x7B97;&#x70BA; {{ heat.base_currency }}{% else %}&#x90E8;&#x5206;&#x532F;&#x7387;&#x672A;&#x53D6;&#x5F97;&#xFF0C;&#x4E0D;&#x52A0;&#x7E3D;&#x6DF7;&#x7B97;{% endif %}
-        </span>
-      </div>
-      <div class="risk-kpis">
-        <div class="risk-kpi">
-          <span class="label">&#x5DF2;&#x6301;&#x6709;&#x505C;&#x640D;&#x98A8;&#x96AA;</span>
-          <span id="portfolio-risk-open" class="value">{{ heat.base_currency }} {{ "{:,.0f}".format(heat.open_risk) if heat.complete else "N/A" }}</span>
-          <span id="portfolio-risk-open-detail" class="detail">{% if heat.risk_pct is not none %}{{ heat.risk_pct|format_pct(sign=False) }} &#x5360;&#x5DF2;&#x63DB;&#x7B97;&#x5E02;&#x503C;{% else %}&#x4F9D;&#x6709;&#x6548;&#x505C;&#x640D;&#x8A08;&#x7B97;{% endif %}</span>
-        </div>
-        <div class="risk-kpi{% if heat.pending_risk %} alert{% endif %}">
-          <span class="label">&#x5F85;&#x57F7;&#x884C;&#x4FDD;&#x7559;&#x98A8;&#x96AA;</span>
-          <span id="portfolio-risk-pending" class="value">{{ heat.base_currency }} {{ "{:,.0f}".format(heat.pending_risk) if heat.complete else "N/A" }}</span>
-          <span id="portfolio-risk-pending-detail" class="detail">{{ portfolio_risk.planned_count }} &#x7B46;&#x898F;&#x5283;&#x4E2D;&#x4EA4;&#x6613;</span>
-        </div>
-        <div class="risk-kpi alert">
-          <span class="label">&#x8DF3;&#x7A7A;&#x58D3;&#x529B;&#x640D;&#x5931;</span>
-          <span id="portfolio-risk-stress" class="value">{{ heat.base_currency }} {{ "{:,.0f}".format(heat.stress_risk) if heat.complete else "N/A" }}</span>
-          <span class="detail">&#x505C;&#x640D;&#x98A8;&#x96AA;&#x52A0;&#x4E00;&#x500B; ATR &#x6216; 3% &#x7F3A;&#x53E3;</span>
-        </div>
-        <div class="risk-kpi{% if portfolio_risk.missing_stops %} alert{% endif %}">
-          <span class="label">&#x7121;&#x6CD5;&#x8A08;&#x7B97;&#x7684;&#x90E8;&#x4F4D;</span>
-          <span id="portfolio-risk-missing" class="value">{{ portfolio_risk.missing_stops|length }}</span>
-          <span class="detail">&#x672A;&#x8A2D;&#x6709;&#x6548;&#x505C;&#x640D;&#x7684;&#x6301;&#x80A1;&#x6216;&#x898F;&#x5283;</span>
-        </div>
-      </div>
-      <div class="portfolio-risk-grid">
-        {% for risk in portfolio_risk.currencies %}
-        <div class="portfolio-risk-item{% if risk.over_budget %} alert{% endif %}" data-market="{{ risk.market }}">
-          <strong>{{ risk.currency }} &#x5DF2;&#x7528; {{ "{:,.0f}".format(risk.open_risk + risk.pending_risk) }}</strong>
-          <span>&#x6301;&#x6709; {{ "{:,.0f}".format(risk.open_risk) }} &middot; &#x4FDD;&#x7559; {{ "{:,.0f}".format(risk.pending_risk) }} &middot; &#x58D3;&#x529B; {{ "{:,.0f}".format(risk.stress_risk) }}</span>
-          {% if risk.risk_budget is not none %}
-          <span>&#x9810;&#x7B97;&#x4F7F;&#x7528; {{ risk.budget_usage_pct|format_pct(sign=False) }} &middot; &#x5269;&#x9918; {{ "{:,.0f}".format(risk.remaining_budget) }}</span>
-          {% else %}
-          <span>&#x5C1A;&#x672A;&#x8A2D;&#x5B9A; {{ risk.currency }} &#x5E33;&#x6236;&#x98A8;&#x96AA;&#x9810;&#x7B97;</span>
-          {% endif %}
-        </div>
-        {% endfor %}
-        {% for alert in portfolio_risk.liquidity_alerts %}
-        <div class="portfolio-risk-item alert" data-market="{{ alert.market }}">
-          <strong>{{ alert.symbol }} &#x6D41;&#x52D5;&#x6027;&#x58D3;&#x529B;</strong>
-          <span>{% if alert.kind == 'planned' %}&#x898F;&#x5283;&#x8A02;&#x55AE;{% else %}&#x73FE;&#x6709;&#x90E8;&#x4F4D;{% endif %}&#x4F54; 20D ADV {{ alert.adv_pct|format_pct(sign=False) }} &middot; 10% &#x53C3;&#x8207;&#x7387;&#x9700; {{ "%.2f"|format(alert.days_to_liquidate) }} &#x65E5;</span>
-        </div>
-        {% endfor %}
-        {% for missing in portfolio_risk.missing_stops %}
-        <div class="portfolio-risk-item alert" data-market="{{ missing.market }}">
-          <strong>{{ missing.symbol }} &#x672A;&#x8A2D;&#x6709;&#x6548;&#x505C;&#x640D;</strong>
-          <span>&#x5148;&#x5B9A;&#x7FA9;&#x5931;&#x6548;&#x50F9;&#xFF0C;&#x518D;&#x589E;&#x52A0;&#x90E8;&#x4F4D;</span>
-        </div>
-        {% endfor %}
-        {% for pair in portfolio_risk.correlated_pairs[:4] %}
-        <div class="portfolio-risk-item alert" data-market="{{ pair.market }}">
-          <strong>{{ pair.left }} / {{ pair.right }} &#x76F8;&#x95DC; {{ "%.2f"|format(pair.correlation) }}</strong>
-          <span>{{ pair.sessions }} &#x500B;&#x4EA4;&#x6613;&#x65E5; &middot; &#x5408;&#x8A08;&#x6BD4;&#x91CD; {{ pair.combined_weight|format_pct(sign=False) }}</span>
-        </div>
-        {% endfor %}
-      </div>
-    </section>
-    {% endif %}
-
+    </details>
     <details id="right-side-validation" class="section signal-validation analysis-tool">
       <summary class="analysis-tool-summary">
         <span class="analysis-tool-title">&#x7B56;&#x7565;&#x9A57;&#x8B49;</span>
@@ -4478,6 +4652,7 @@
       </div>
       </div></details>
 
+    <details class="section daily-evidence"><summary>盤前與事件快照</summary>
     <section class="command-center" aria-label="Today">
       <div id="hero" class="command-hero">
         {% for item in hero %}
@@ -4533,8 +4708,10 @@
         </div>
         {% endif %}
       </aside>
-    </section>
+    </section>    </details>
 
+
+    <details class="section daily-evidence"><summary>決策依據明細</summary>
     <section id="todays-focus" class="section section-primary">
       <div class="section-header">
         <h2>決策清單</h2>
@@ -4581,8 +4758,10 @@
           {% else %}<div class="section-empty">目前沒有明顯追高風險。</div>{% endif %}
         </div>
       </div>
-    </section>
+    </section>    </details>
 
+
+    <details class="section daily-evidence"><summary>資金配置明細</summary>
     <section id="capital-allocation" class="section section-primary">
       <div class="section-header">
         <h2>資金配置清單</h2>
@@ -4615,8 +4794,10 @@
           </tbody>
         </table>
       </div>
-    </section>
+    </section>    </details>
 
+
+    <details class="section daily-evidence"><summary>研究待辦明細</summary>
     <section id="research-queue" class="section section-primary">
       <div class="section-header">
         <h2>研究待辦</h2>
@@ -4679,9 +4860,11 @@
           <div class="section-empty">{{ history.history_days }} 天歷史資料已從 SQLite 載入。</div>
         </div>
       </div>
-    </section>
+    </section>    </details>
+
 
     {% if book_today %}
+    <details class="section daily-evidence"><summary>持股變動明細</summary>
     <section id="book-today" class="section section-primary">
       <div class="section-header">
         <h2>今日持股</h2>
@@ -4695,10 +4878,12 @@
         </a>
         {% endfor %}
       </div>
-    </section>
+    </section>    </details>
+
     {% endif %}
 
     {% if book_impact %}
+    <details class="section daily-evidence"><summary>持股貢獻明細</summary>
     <section id="book-impact" class="section section-secondary">
       <div class="section-header">
         <h2>持股貢獻明細 <span class="count">({{ book_impact|length }})</span></h2>
@@ -4727,7 +4912,8 @@
           </tbody>
         </table>
       </div>
-    </section>
+    </section>    </details>
+
     {% endif %}
 
     {% if report.premarket %}
@@ -4884,192 +5070,6 @@
           </tbody>
         </table>
       </div>
-    </section>
-    {% endif %}
-
-    {% if portfolio and portfolio.holdings %}
-    <section id="my-book" class="section my-book-section">
-      <div class="section-header">
-        <h2>持股總覽 <span class="count">({{ portfolio.holdings|length }} 檔持股)</span></h2>
-        <span class="regime-pill" style="background:var(--info-bg);color:var(--info);" title="各持股當日漲跌幅乘以持股比重後加總">
-          今日帳面影響 {{ portfolio.total_impact_pct|format_pct }}
-        </span>
-      </div>
-
-      <div class="my-book-stats">
-        <div class="stat" title="所有持股比重加總">
-          <span class="label">已投入比重</span>
-          <span class="value">{{ portfolio.total_weight_pct|format_pct(sign=False) }}</span>
-        </div>
-        {% if portfolio.total_pl_dollar is not none %}
-        <div class="stat" title="以現價相對平均成本計算的未實現損益">
-          <span class="label">未實現損益</span>
-          <span class="value change change-{{ 'pos' if portfolio.total_pl_dollar >= 0 else 'neg' }}">${{ "{:+,.0f}".format(portfolio.total_pl_dollar) }}{% if portfolio.total_pl_pct is not none %} ({{ portfolio.total_pl_pct|format_pct }}){% endif %}</span>
-        </div>
-        {% endif %}
-        {% if portfolio.addable_cash is not none %}
-        <div class="stat" title="設定中可投入的現金">
-          <span class="label">可投入現金</span>
-          <span class="value">${{ "{:,.0f}".format(portfolio.addable_cash) }}</span>
-        </div>
-        {% endif %}
-        {% if portfolio.total_value is not none %}
-        <div class="stat" title="設定中的投資組合總值">
-          <span class="label">組合總值</span>
-          <span class="value">${{ "{:,.0f}".format(portfolio.total_value) }}</span>
-        </div>
-        {% endif %}
-        {% if portfolio.max_single_weight is not none %}
-        <div class="stat" title="單一標的持股比重上限">
-          <span class="label">單一持股上限</span>
-          <span class="value">{{ portfolio.max_single_weight|format_pct(sign=False) }}</span>
-        </div>
-        {% endif %}
-      </div>
-
-      {% if portfolio.over_concentrated %}
-      <div class="concentration-warning" role="alert">
-        <strong>集中風險</strong> — {{ portfolio.over_concentrated|length }} 檔持股超過 {{ portfolio.concentration_threshold|format_pct(sign=False) }}：
-        {% for r in portfolio.over_concentrated %}<a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }} {{ r.weight|format_pct(sign=False) }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.
-        加碼前請先檢查整體曝險。
-      </div>
-      {% endif %}
-
-      <div class="my-book-grid">
-        <div class="my-book-card winners">
-          <div class="mb-label">最大正面影響</div>
-          {% if portfolio.winners %}
-          <ul class="mb-list">
-            {% for r in portfolio.winners %}
-            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
-              <span class="mb-pct change-pos">+{{ "%.2f"|format(r.book_impact) }}%</span>
-              <span class="mb-detail">{{ "%.2f"|format(r.change_pct) }}% × {{ r.weight }}% 比重</span>
-            </li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="mb-empty">今日沒有正面貢獻持股。</div>{% endif %}
-        </div>
-
-        <div class="my-book-card losers">
-          <div class="mb-label">最大負面影響</div>
-          {% if portfolio.losers %}
-          <ul class="mb-list">
-            {% for r in portfolio.losers %}
-            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
-              <span class="mb-pct change-neg">{{ "%.2f"|format(r.book_impact) }}%</span>
-              <span class="mb-detail">{{ "%.2f"|format(r.change_pct) }}% × {{ r.weight }}% 比重</span>
-            </li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="mb-empty">今日沒有負面貢獻持股。</div>{% endif %}
-        </div>
-
-        <div class="my-book-card winners">
-          <div class="mb-label">總報酬領先</div>
-          {% if portfolio.pl_leaders %}
-          <ul class="mb-list">
-            {% for r in portfolio.pl_leaders %}
-            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
-              <span class="mb-pct change-pos">+{{ "%.1f"|format(r.pl_pct) }}%</span>
-              <span class="mb-detail">{% if r.pl_dollar is not none %}${{ "{:+,.0f}".format(r.pl_dollar) }}{% endif %}</span>
-            </li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="mb-empty">目前沒有獲利持股。</div>{% endif %}
-        </div>
-
-        <div class="my-book-card losers">
-          <div class="mb-label">總報酬落後</div>
-          {% if portfolio.pl_laggards %}
-          <ul class="mb-list">
-            {% for r in portfolio.pl_laggards %}
-            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
-              <span class="mb-pct change-neg">{{ "%.1f"|format(r.pl_pct) }}%</span>
-              <span class="mb-detail">{% if r.pl_dollar is not none %}${{ "{:+,.0f}".format(r.pl_dollar) }}{% endif %}</span>
-            </li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="mb-empty">目前沒有落後持股。</div>{% endif %}
-        </div>
-
-        <div class="my-book-card events">
-          <div class="mb-label">3 天內事件</div>
-          {% if portfolio.event_soon %}
-          <ul class="mb-list">
-            {% for r in portfolio.event_soon %}
-            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
-              <span class="mb-detail">財報{% if r.earnings_days == 0 %}今日公布{% elif r.earnings_days == 1 %}明日公布{% else %} {{ r.earnings_days }} 天後公布{% endif %} · {{ r.weight }}% 比重</span>
-            </li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="mb-empty">目前沒有近期事件。</div>{% endif %}
-        </div>
-
-        <div class="my-book-card risks">
-          <div class="mb-label">投資論點風險</div>
-          {% if portfolio.thesis_risk %}
-          <ul class="mb-list">
-            {% for r in portfolio.thesis_risk %}
-            <li><a href="#{{ r.symbol|ticker_anchor }}">{{ r.symbol }}</a>
-              <span class="mb-detail">{{ r.weight }}% 比重 {% if r.thesis_risk %}· 已標記{% endif %}</span>
-            </li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="mb-empty">目前沒有投資論點警示。</div>{% endif %}
-        </div>
-
-        <div class="my-book-card sectors">
-          <div class="mb-label">產業集中度</div>
-          {% if portfolio.sectors %}
-          {% for bucket in portfolio.sectors %}
-          <div class="sector-row{% if bucket.get('over_cap') %} over-cap{% endif %}" {% if bucket.get('over_cap') %}title="超過 {{ bucket.cap }}% 上限"{% endif %}>
-            <span>{{ bucket.sector|zh_text }} <span class="tickers">({{ bucket.tickers|join(', ') }})</span></span>
-            <span>{{ bucket.weight|format_pct(sign=False) }}</span>
-          </div>
-          {% endfor %}
-          {% else %}<div class="mb-empty">目前沒有產業資料。</div>{% endif %}
-        </div>
-
-        <div class="my-book-card stops">
-          <div class="mb-label">距停損 ≤ 5%</div>
-          {% if portfolio.stop_warnings %}
-          {% for w in portfolio.stop_warnings %}
-          <div class="stop-row tone-{{ w.tone }}">
-            <a href="#{{ w.symbol|ticker_anchor }}">{{ w.symbol }}</a>
-            <span class="detail">現價 ${{ "%.2f"|format(w.last) }} / 停損 ${{ "%.2f"|format(w.stop_loss) }}</span>
-            <span>{{ w.distance_pct|format_pct }}</span>
-          </div>
-          {% endfor %}
-          {% else %}<div class="mb-empty">所有持股均高於停損安全距離。</div>{% endif %}
-        </div>
-      </div>
-
-      {% if portfolio_risk and (portfolio_risk.currencies or portfolio_risk.correlated_pairs or portfolio_risk.missing_stops) %}
-      <div class="portfolio-risk-band portfolio-risk-legacy">
-        <h3>&#x5E33;&#x6236;&#x98A8;&#x96AA;&#x6AA2;&#x67E5;</h3>
-        <div class="portfolio-risk-grid">
-          {% for risk in portfolio_risk.currencies %}
-          <div class="portfolio-risk-item{% if risk.over_budget %} alert{% endif %}" data-market="{{ risk.market }}">
-            <strong>{{ risk.currency }} &#x505C;&#x640D;&#x98A8;&#x96AA; {{ "{:,.0f}".format(risk.risk_at_stop) }}</strong>
-            <span>&#x5E02;&#x503C; {{ "{:,.0f}".format(risk.market_value) }} &middot; {{ risk.with_stop }}/{{ risk.positions }} &#x7B46;&#x5DF2;&#x8A2D;&#x505C;&#x640D;{% if risk.risk_pct is not none %} &middot; {{ risk.risk_pct|format_pct(sign=False) }}{% endif %}</span>
-            {% if risk.risk_budget is not none %}<span>&#x4F54;&#x98A8;&#x96AA;&#x9810;&#x7B97; {{ risk.budget_usage_pct|format_pct(sign=False) }}</span>{% endif %}
-          </div>
-          {% endfor %}
-          {% for pair in portfolio_risk.correlated_pairs %}
-          <div class="portfolio-risk-item alert" data-market="{{ pair.market }}">
-            <strong>{{ pair.left }} / {{ pair.right }} &#x76F8;&#x95DC; {{ "%.2f"|format(pair.correlation) }}</strong>
-            <span>{{ pair.sessions }} &#x6B21;&#x89C0;&#x5BDF; &middot; &#x5408;&#x8A08;&#x6BD4;&#x91CD; {{ pair.combined_weight|format_pct(sign=False) }}</span>
-          </div>
-          {% endfor %}
-          {% for missing in portfolio_risk.missing_stops %}
-          <div class="portfolio-risk-item alert" data-market="{{ missing.market }}">
-            <strong>{{ missing.symbol }} &#x672A;&#x8A2D;&#x6709;&#x6548;&#x505C;&#x640D;</strong>
-            <span>&#x7121;&#x6CD5;&#x8A08;&#x5165;&#x5E33;&#x6236;&#x98A8;&#x96AA;&#x4E0A;&#x9650;</span>
-          </div>
-          {% endfor %}
-        </div>
-      </div>
-      {% endif %}
     </section>
     {% endif %}
 
@@ -5251,6 +5251,7 @@
     </section>
 
     {% if rule_alerts %}
+    <details class="section daily-evidence"><summary>交易規則警示明細</summary>
     <section id="rule-alerts" class="section section-primary">
       <div class="section-header">
         <h2>規則警示 <span class="count">({{ rule_alerts|length }} 檔)</span></h2>
@@ -5265,26 +5266,11 @@
         </a>
         {% endfor %}
       </div>
-    </section>
+    </section>    </details>
+
     {% endif %}
 
-    {% if report.warnings %}
-    <section id="global-warnings" class="section section-secondary">
-      <h2>全域警示 <span class="count">({{ report.warnings|length }})</span></h2>
-      <ul class="warning-list">
-        {% for warning in report.warnings[:2] %}<li>{{ warning|zh_text }}</li>{% endfor %}
-      </ul>
-      {% if report.warnings|length > 2 %}
-      <details class="details-card">
-        <summary>查看其餘 {{ report.warnings|length - 2 }} 項系統警示</summary>
-        <ul class="warning-list">
-          {% for warning in report.warnings[2:] %}<li>{{ warning|zh_text }}</li>{% endfor %}
-        </ul>
-      </details>
-      {% endif %}
-    </section>
-    {% endif %}
-
+    <details class="section daily-evidence"><summary>個股資料品質</summary>
     <section id="data-quality" class="section section-secondary">
       <h2>資料品質
         <span class="count">(平均可信度 {{ data_quality.average }}/100 · {{ data_quality.checked }} 檔)</span>
@@ -5314,7 +5300,8 @@
       {% else %}
       <div class="section-empty">所有標的可信度皆達 80 分以上，本次沒有資料品質警示。</div>
       {% endif %}
-    </section>
+    </section>    </details>
+
 
     <section id="macro" class="section section-secondary">
       <h2>總經日曆 <span class="count">(近期事件)</span></h2>
@@ -5600,7 +5587,7 @@
         {% set health = item|stock_health %}
         {% set health_score_trend = score_trend(item.ticker.symbol, 'health') %}
         {% set right_side_score_trend = score_trend(item.ticker.symbol, 'right_side') %}
-        <article class="ticker-card {{ state }}" id="{{ item.ticker.symbol|ticker_anchor }}" data-symbol="{{ item.ticker.symbol }}" data-company="{{ item.ticker.company_name|lower }}" data-market="{{ item.ticker.market }}" data-state="{{ state }}" data-has-risk="{{ '1' if item|has_risk_signal else '0' }}" data-earnings-days="{% if delta is not none %}{{ delta }}{% endif %}" data-topics="{{ item|topic_tags|join(' ') }}" data-last-close="{{ item|metric_raw('last_close') }}" data-previous-close="{{ item|metric_raw('previous_close') }}" data-market-cap="{{ item|metric_raw('market_cap') }}" data-trailing-pe="{{ item|metric_raw('trailing_pe') }}" data-forward-pe="{{ item|metric_raw('forward_pe') }}" data-eps-growth="{{ item|metric_raw('eps_growth_pct') }}" data-eps-rev-30d="{{ item|metric_raw('fy1_eps_revision_30d') }}" data-revenue-rev-30d="{{ item|metric_raw('fy1_revenue_revision_30d') }}" data-next-q-revenue-rev-30d="{{ item|metric_raw('next_q_revenue_revision_30d') }}" data-rsi="{{ item|metric_raw('rsi_14') }}" data-volume-x="{{ item|metric_raw('volume_vs_20d') }}" data-gap-pct="{{ item|metric_raw('gap_percent') }}" data-atr-pct="{{ item|metric_raw('atr_20_percent') }}" data-premarket-change="{% if pmchg is not none %}{{ pmchg }}{% endif %}" data-position-status="{{ pos.status }}" data-position-shares="{% if pos.shares is not none %}{{ pos.shares }}{% endif %}" data-position-avg-cost="{% if pos.avg_cost is not none %}{{ pos.avg_cost }}{% endif %}" data-position-size="{% if pos.position_size is not none %}{{ pos.position_size }}{% endif %}" data-position-stop-loss="{% if pos.stop_loss is not none %}{{ pos.stop_loss }}{% endif %}" data-position-weight="{% if pos.portfolio_weight is not none %}{{ pos.portfolio_weight }}{% endif %}" data-pl-pct="{% if pos.pl_pct is not none %}{{ pos.pl_pct }}{% endif %}" data-book-impact="{% if pos.book_impact is not none %}{{ pos.book_impact }}{% endif %}" data-watch="{{ item.ticker.keywords[:3]|join(', ') }}" data-news-count="{{ item.articles|length }}" data-top-news-count="{{ item|top_news_count }}" data-top-news-signatures="{{ item|top_news_signatures }}" data-valuation-risk="{{ item|valuation_risk }}" data-sector="{{ (sector or '')|lower }}" data-cluster="{{ cluster or '' }}" data-daily-change="{% if dchg is not none %}{{ dchg }}{% endif %}" data-from-high="{% if fhigh is not none %}{{ fhigh }}{% endif %}" data-trend="{{ insights.trend|join(' / ') if insights.trend else '' }}" data-trend-tone="{{ insights.trend_tone }}" data-right-side-score="{{ insights.score.score if insights.score else '' }}" data-right-side-status="{{ insights.score.slug if insights.score else '' }}" data-right-side-tone="{{ insights.score.tone if insights.score else '' }}" data-technical-priority="{{ technical.priority if technical else 0 }}" data-technical-label="{{ technical.status|zh_text if technical else '' }}" data-thesis-state="{{ research.thesis_state }}" data-thesis-trigger="{{ research.thesis_trigger }}" data-review-status="{{ research.review_status }}" data-last-reviewed-at="{{ research.last_reviewed_at.isoformat() if research.last_reviewed_at else '' }}" data-news-burst="{% if history_current %}{{ history_current.news_burst_score }}{% endif %}" data-attention-score="{% if history_current %}{{ history_current.attention_score }}{% endif %}" data-confidence-score="{{ dq.score }}" data-confidence-tag="{{ dq.tag }}" data-health-score="{{ health.score if health.score is not none else '' }}" data-health-status="{{ health.status }}">
+        <article class="ticker-card {{ state }}" id="{{ item.ticker.symbol|ticker_anchor }}" data-symbol="{{ item.ticker.symbol }}" data-company="{{ item.ticker.company_name|lower }}" data-market="{{ item.ticker.market }}" data-state="{{ state }}" data-has-risk="{{ '1' if item|has_risk_signal else '0' }}" data-earnings-days="{% if delta is not none %}{{ delta }}{% endif %}" data-topics="{{ item|topic_tags|join(' ') }}" data-last-close="{{ item|metric_raw('last_close') if not pos.price_suspect else '' }}" data-previous-close="{{ item|metric_raw('previous_close') }}" data-market-cap="{{ item|metric_raw('market_cap') }}" data-trailing-pe="{{ item|metric_raw('trailing_pe') }}" data-forward-pe="{{ item|metric_raw('forward_pe') }}" data-eps-growth="{{ item|metric_raw('eps_growth_pct') }}" data-eps-rev-30d="{{ item|metric_raw('fy1_eps_revision_30d') }}" data-revenue-rev-30d="{{ item|metric_raw('fy1_revenue_revision_30d') }}" data-next-q-revenue-rev-30d="{{ item|metric_raw('next_q_revenue_revision_30d') }}" data-rsi="{{ item|metric_raw('rsi_14') }}" data-volume-x="{{ item|metric_raw('volume_vs_20d') }}" data-gap-pct="{{ item|metric_raw('gap_percent') }}" data-atr-pct="{{ item|metric_raw('atr_20_percent') }}" data-premarket-change="{% if pmchg is not none %}{{ pmchg }}{% endif %}" data-position-status="{{ pos.status }}" data-position-shares="{% if pos.shares is not none %}{{ pos.shares }}{% endif %}" data-position-avg-cost="{% if pos.avg_cost is not none %}{{ pos.avg_cost }}{% endif %}" data-position-size="{% if pos.position_size is not none %}{{ pos.position_size }}{% endif %}" data-position-stop-loss="{% if pos.stop_loss is not none %}{{ pos.stop_loss }}{% endif %}" data-position-weight="{% if pos.portfolio_weight is not none %}{{ pos.portfolio_weight }}{% endif %}" data-pl-pct="{% if pos.pl_pct is not none %}{{ pos.pl_pct }}{% endif %}" data-book-impact="{% if pos.book_impact is not none %}{{ pos.book_impact }}{% endif %}" data-watch="{{ item.ticker.keywords[:3]|join(', ') }}" data-news-count="{{ item.articles|length }}" data-top-news-count="{{ item|top_news_count }}" data-top-news-signatures="{{ item|top_news_signatures }}" data-valuation-risk="{{ item|valuation_risk }}" data-sector="{{ (sector or '')|lower }}" data-cluster="{{ cluster or '' }}" data-daily-change="{% if dchg is not none %}{{ dchg }}{% endif %}" data-from-high="{% if fhigh is not none %}{{ fhigh }}{% endif %}" data-trend="{{ insights.trend|join(' / ') if insights.trend else '' }}" data-trend-tone="{{ insights.trend_tone }}" data-right-side-score="{{ insights.score.score if insights.score else '' }}" data-right-side-status="{{ insights.score.slug if insights.score else '' }}" data-right-side-tone="{{ insights.score.tone if insights.score else '' }}" data-technical-priority="{{ technical.priority if technical else 0 }}" data-technical-label="{{ technical.status|zh_text if technical else '' }}" data-thesis-state="{{ research.thesis_state }}" data-thesis-trigger="{{ research.thesis_trigger }}" data-review-status="{{ research.review_status }}" data-last-reviewed-at="{{ research.last_reviewed_at.isoformat() if research.last_reviewed_at else '' }}" data-news-burst="{% if history_current %}{{ history_current.news_burst_score }}{% endif %}" data-attention-score="{% if history_current %}{{ history_current.attention_score }}{% endif %}" data-confidence-score="{{ dq.score }}" data-confidence-tag="{{ dq.tag }}" data-health-score="{{ health.score if health.score is not none else '' }}" data-health-status="{{ health.status }}">
           <div class="ticker-head">
             <div>
               <div class="ticker-symbol">{{ item.ticker.display_symbol }}<span class="market-badge">{{ item.ticker.market|market_label }}</span></div>
@@ -5772,6 +5759,22 @@
               <div class="health-diagnostic-action"><strong>下一步：</strong>{{ health.action }}</div>
             </div>
           </details>
+          {% if item.ticker.market == 'crypto' and item.ticker.symbol in ('BTC-USD', 'ETH-USD') %}
+          <section class="tw-market-snapshot" aria-label="加密市場因子" data-crypto-factors="{{ item.ticker.symbol }}">
+            <strong>{{ item.ticker.display_symbol }} 市場因子</strong>
+            <div class="tw-market-grid">{% for key, label in crypto_factor_labels.items() %}{% set obs = item.market_factors.get(key) %}
+              <div class="tw-market-cell" data-factor="{{ key }}"><span class="label">{{ label }}</span>
+                {% if obs %}<span class="value">{{ '%+.5f'|format(obs.value) if key == 'funding' else '%.2f'|format(obs.value) }} {{ obs.unit }}</span>
+                <small>{% if key == 'etf_flow' %}美股交易日 {{ obs.as_of[:10] }}{% else %}{{ obs.as_of[:16]|replace('T', ' ') }} UTC{% endif %} · {{ obs.status }} · <a href="{{ obs.url }}">{{ obs.source }}</a></small>
+                {% else %}<span class="value">資料待更新</span>{% endif %}
+              </div>{% endfor %}</div>
+          </section>
+          {% endif %}
+          {% if item.ticker.market in ('twse', 'tpex') and item.ticker.has_fundamentals and item.market_factors %}
+          <div class="tw-market-grid" aria-label="單月營收動能">{% for key,label in [('revenue_yoy','月營收 YoY'),('revenue_mom','月營收 MoM')] %}{% set obs=item.market_factors.get(key) %}
+            <div class="tw-market-cell"><span class="label">{{ label }}</span>{% if obs %}<span class="value">{{ obs.value|format_pct }}</span>
+            <small>{{ obs.as_of[:7] }} · <a href="{{ obs.url }}">{{ obs.source }}</a></small>{% else %}<span>尚未公布</span>{% endif %}</div>{% endfor %}</div>
+          {% endif %}
           {% if item.taiwan_market %}
           {% set tw = item.taiwan_market %}
           <section class="tw-market-snapshot" aria-label="Taiwan market disclosure">
@@ -5783,7 +5786,7 @@
               {% if tw.monthly_revenue is not none %}
               <div class="tw-market-cell"><span class="label">&#x6708;&#x71DF;&#x6536;{% if tw.revenue_month %} {{ tw.revenue_month }}{% endif %}</span><span class="value">{{ tw.monthly_revenue|format_tw_revenue }}</span></div>
               {% endif %}
-              {% if tw.monthly_revenue_yoy_pct is not none %}
+              {% if tw.monthly_revenue_yoy_pct is not none and not item.market_factors %}
               <div class="tw-market-cell"><span class="label">&#x6708;&#x71DF;&#x6536; YoY</span><span class="value change change-{{ tw.monthly_revenue_yoy_pct|change_class }}">{{ tw.monthly_revenue_yoy_pct|format_pct }}</span></div>
               {% endif %}
               {% if tw.cash_dividend_per_share is not none %}
@@ -5831,7 +5834,7 @@
               <div class="execution-metric"><span class="label">&#x90E8;&#x4F4D;&#x4E0A;&#x9650;</span><span class="value">{% if execution.max_units is not none %}{{ "{:,}".format(execution.max_units) }} &#x55AE;&#x4F4D;{% elif execution.risk_pct is not none %}{{ execution.risk_pct|format_pct(sign=False) }} &#x98A8;&#x96AA;{% else %}待確認風險{% endif %}</span></div>
             </div>
             <div class="execution-plan-grid execution-plan-secondary">
-              <div class="execution-metric"><span class="label">&#x5E33;&#x6236;&#x98A8;&#x96AA;&#x5BB9;&#x91CF;</span><span class="value">{% if execution.risk_available is not none %}{{ execution.currency }} {{ "{:,.0f}".format(execution.risk_available) }} &#x53EF;&#x7528;{% else %}&#x672A;&#x8A2D;&#x9810;&#x7B97;{% endif %}</span></div>
+              <div class="execution-metric"><span class="label">&#x5E33;&#x6236;&#x98A8;&#x96AA;&#x5BB9;&#x91CF;</span><span class="value">{% if execution.risk_available is not none %}{{ execution.currency }} {{ "{:,.0f}".format(execution.risk_available) }} &#x53EF;&#x7528;{% elif execution.risk_budget is not none %}額度待確認{% else %}未設預算{% endif %}</span></div>
               <div class="execution-metric"><span class="label">&#x8A02;&#x55AE;&#x6D41;&#x52D5;&#x6027;</span><span class="value">{% if execution.order_adv_pct is not none %}ADV {{ execution.order_adv_pct|format_pct(sign=False) }} &middot; {{ "%.2f"|format(execution.days_to_liquidate) }} &#x65E5;{% elif execution.risk_budget is none %}待設定風險預算{% else %}尚未估算{% endif %}</span></div>
               <div class="execution-metric"><span class="label">&#x8DF3;&#x7A7A;&#x58D3;&#x529B; / &#x55AE;&#x4F4D;</span><span class="value">{% if execution.stress_risk_per_unit is not none %}{{ execution.currency }} {{ "{:,.2f}".format(execution.stress_risk_per_unit) }}{% else %}待確認失效價{% endif %}</span></div>
               <div class="execution-metric"><span class="label">&#x8CC7;&#x6599;&#x4F86;&#x6E90;</span><span class="value">{{ execution.data_source }} &middot; {{ execution.data_as_of.isoformat() if execution.data_as_of else 'N/A' }}</span></div>
@@ -5890,6 +5893,7 @@
               <div class="position-chip">
                 <span class="label">均價</span>
                 <span class="value">{{ pos.avg_cost|metric_value }}</span>
+                {% if item.ticker.position_basis_note %}<small>{{ item.ticker.position_basis_note }}{% for event in item.ticker.stock_splits if event.first_session <= report.report_date %} <a href="{{ event.source }}">公告</a>{% endfor %}</small>{% endif %}
               </div>
               <div class="position-chip">
                 <span class="label">P/L</span>
@@ -6088,9 +6092,8 @@
           {% endif %}
 
           {% if item.warnings %}
-          <ul class="warning-list">
-            {% for warning in item.warnings %}<li>{{ warning }}</li>{% endfor %}
-          </ul>
+          <details><summary>個股資料來源紀錄（{{ item.warnings|length }}）</summary>
+          <ul>{% for warning in item.warnings %}<li>{{ warning|zh_text }}</li>{% endfor %}</ul></details>
           {% endif %}
 
           {% set pre_er = item|pre_earnings_card %}
@@ -6210,6 +6213,9 @@
             <div class="user-tools">
               <label class="compare-label"><input type="checkbox" class="compare-check" value="{{ item.ticker.symbol }}"> 加入比較</label>
               <div class="position-editor" data-position-editor="{{ item.ticker.symbol }}">
+                {% if item.ticker.stock_splits %}<label>股數與成本的計價日
+                  <input type="date" data-position-field="basis_date" data-position-symbol="{{ item.ticker.symbol }}">
+                </label><small data-basis-status></small>{% endif %}
                 <label>狀態
                   <select data-position-field="status" data-position-symbol="{{ item.ticker.symbol }}">
                     <option value="watchlist">觀察中</option>
@@ -6393,6 +6399,12 @@
       if (!grid) return;
 
       var initialResearch = {{ research_payload|tojson }};
+      window.__researchSeed = initialResearch;
+      window.__researchKey = "stock-research-sync/" + location.pathname + "/" + {{ report.generated_at.isoformat()|tojson }};
+      try {
+        var synchronized = JSON.parse(sessionStorage.getItem(window.__researchKey) || "null");
+        if (synchronized && synchronized.state) initialResearch = synchronized.state;
+      } catch (e) {}
       var portfolioRiskByMarket = {{ portfolio_risk.market_summaries|tojson }};
       var cards = Array.prototype.slice.call(grid.querySelectorAll(".ticker-card"));
       var search = document.getElementById("quick-search");
@@ -6500,7 +6512,10 @@
       function readJson(key, fallback) {
         try {
           var raw = localStorage.getItem(key);
-          return raw ? JSON.parse(raw) : fallback;
+          if (!raw) return fallback;
+          var parsed = JSON.parse(raw);
+          return parsed && fallback && typeof parsed === "object" && !Array.isArray(parsed) && !Array.isArray(fallback)
+            ? Object.assign({}, fallback, parsed) : parsed;
         } catch (e) { return fallback; }
       }
 
@@ -6549,32 +6564,49 @@
           var value = numberOrNull(rec[field]);
           if (value != null) out[field] = value;
         });
+        if (rec.basis_date) out.basis_date = rec.basis_date;
         var sector = (rec.sector || "").trim();
         if (sector) out.sector = sector;
         return out;
       }
 
-      function positionStateFor(card) {
-        var s = symbol(card);
-        var rec = Object.assign({}, positions[s] || {});
-        if (!rec.status) rec.status = card.dataset.positionStatus || "watchlist";
-        ["shares", "avg_cost", "portfolio_weight", "position_size", "stop_loss"].forEach(function (field) {
-          if (rec[field] == null || rec[field] === "") {
-            var key = {
-              shares: "positionShares",
-              avg_cost: "positionAvgCost",
-              portfolio_weight: "positionWeight",
-              position_size: "positionSize",
-              stop_loss: "positionStopLoss"
-            }[field];
-            rec[field] = numberOrNull(card.dataset[key]);
-          }
+      // Older local drafts did not record whether share and cost fields preceded a split.
+      function positionDraft(sym, draft) {
+        var baseline = (tickerState[sym] || {}).position || {};
+        var rec = Object.assign({}, baseline, draft);
+        var basis = window.__researchSeed.position_bases[sym];
+        if (!basis || !draft || draft.basis_date) return rec;
+        var fields = ["shares", "avg_cost", "stop_loss"].filter(function (k) { return draft[k] != null; });
+        var match = [baseline, basis.original].find(function (known) {
+          return known.basis_date && fields.every(function (k) { return Number(draft[k]) === known[k]; });
         });
+        if (match) return Object.assign({}, match, draft, {basis_date:match.basis_date});
+        rec.basis_date = "";
         return rec;
+      }
+      window.positionDraft = positionDraft;
+      function positionStateFor(card) {
+        return positionDraft(symbol(card), positions[symbol(card)]);
       }
 
       function applyPositionToCard(card) {
         var rec = positionStateFor(card);
+        var sym = symbol(card);
+        var basis = window.__researchSeed.position_bases[sym];
+        var day = window.__researchSeed.position_dates[sym];
+        if (basis && rec.status === "holding") {
+          var splits = basis.splits.filter(function (event) { return event[0] <= day; });
+          var unknown = !day || rec.basis_date > day || (!rec.basis_date && splits.length);
+          var note = card.querySelector("[data-basis-status]");
+          if (note) note.textContent = unknown ? "請核對計價日，股數、損益與曝險暫停估算。" : "";
+          var ratio = splits.filter(function (event) { return event[0] > rec.basis_date; })
+                            .reduce(function (total, event) { return total * event[1]; }, 1);
+          rec = Object.assign({}, rec);
+          for (var field of ["shares", "avg_cost", "stop_loss"]) {
+            if (unknown) rec[field] = null;
+            else if (rec[field] != null) rec[field] *= field === "shares" ? ratio : 1 / ratio;
+          }
+        }
         var last = numberOrNull(card.dataset.lastClose);
         var prev = numberOrNull(card.dataset.previousClose);
         var shares = numberOrNull(rec.shares);
@@ -6907,7 +6939,7 @@
         var labels = { us: "美股", taiwan: "台股", crypto: "加密貨幣" };
         var list = document.getElementById("market-summary-list");
         var detail = document.getElementById("market-summary-detail");
-        var section = document.getElementById("daily-summary");
+        var section = document.getElementById("daily-summary-evidence");
         function priority(card) {
           var stateWeight = { hot: 500, warn: 420, warm: 260, quiet: 80 }[card.dataset.state] || 0;
           var earningsDays = parseInt(card.dataset.earningsDays, 10);
@@ -6973,7 +7005,7 @@
           if (node) node.textContent = value;
         }
         function riskValue(key) {
-          if (!complete) return "N/A";
+          if (!complete || (key !== "market_value" && summary.risk_complete === false)) return "待確認";
           var value = Number(summary[key] || 0);
           return baseCurrency + " " + Math.round(value).toLocaleString("en-US");
         }
@@ -7040,7 +7072,7 @@
         });
 
         var scopedSections = [
-          ["morning-actions", ".morning-action"], ["todays-focus", ".focus-list li"],
+          ["todays-focus", ".focus-list li"],
           ["capital-allocation", "tbody tr"], ["research-queue", ".focus-list li"],
           ["today-catalysts", "li"], ["post-earnings-scoreboard", "tbody tr"],
           ["overextended", "li"], ["rule-alerts", "li"], ["earnings", ".earnings-pill"],
@@ -7069,14 +7101,13 @@
         var mapContext = document.getElementById("market-map-context");
         if (mapContext) mapContext.textContent = labelsForMarket(activeMarket) + "產業分組，跟隨頁首市場切換";
         var hasHoldings = selectedCards.some(function (card) { return card.dataset.positionStatus === "holding"; });
-        var allHoldingsMatch = cards.filter(function (card) { return card.dataset.positionStatus === "holding"; }).every(marketMatch);
         ["book-today", "book-impact"].forEach(function (id) {
           var section = document.getElementById(id);
           if (section) section.classList.toggle("is-market-hidden", !hasHoldings);
         });
 
         var myBook = document.getElementById("my-book");
-        if (myBook) myBook.classList.toggle("is-market-hidden", !hasHoldings || !allHoldingsMatch);
+        if (myBook) myBook.classList.toggle("is-market-hidden", !hasHoldings);
 
         updatePortfolioRisk();
 
@@ -7087,7 +7118,7 @@
         var newsCount = document.querySelector("#news h2 .count");
         if (newsCount) newsCount.textContent = "(" + values["market-stat-news"] + ")";
 
-        var briefValues = document.querySelectorAll("#daily-summary .brief-metric-value");
+        var briefValues = document.querySelectorAll("#daily-summary-evidence .brief-metric-value");
         if (briefValues.length >= 6) {
           briefValues[0].textContent = selectedCards.filter(function (card) { return card.dataset.state === "hot"; }).length;
           briefValues[1].textContent = selectedCards.filter(function (card) { var gap = parseFloat(card.dataset.premarketChange || card.dataset.gapPct); return !isNaN(gap) && Math.abs(gap) >= 3; }).length;
@@ -7340,15 +7371,15 @@
             var rec = positionStateFor(card);
             input.value = rec[field] == null ? "" : rec[field];
             input.addEventListener("input", function () {
-              var current = Object.assign({}, positions[s] || positionStateFor(card));
-              current[field] = field === "status" ? input.value : input.value;
+              var current = positionStateFor(card);
+              current[field] = input.value;
               positions[s] = cleanPosition(current);
               writeJson("stock-daily-draft-positions", positions);
               applyPositionToCard(card);
               renderCompare();
             });
             input.addEventListener("change", function () {
-              var current = Object.assign({}, positions[s] || positionStateFor(card));
+              var current = positionStateFor(card);
               current[field] = input.value;
               positions[s] = cleanPosition(current);
               writeJson("stock-daily-draft-positions", positions);
@@ -8088,7 +8119,7 @@
             reduce_zone: plan.reduce_zone || "",
             stop_loss: plan.stop_loss || "",
             earnings_questions: (earningsQuestions[sym] || []).filter(function (q) { return (q || "").trim(); }),
-            position: cleanPosition(positions[sym] || positionStateFor(card)),
+            position: cleanPosition(positionStateFor(card)),
             post_earnings_review: (window.postEarningsState && window.postEarningsState[sym]) || {}
           };
         });
@@ -9014,11 +9045,7 @@
 
       if (!saveBtn) return;
 
-      saveBtn.addEventListener("click", function () {
-        saveBtn.disabled = true;
-        saveStatus.textContent = "正在儲存...";
-        saveStatus.className = "save-status is-saving";
-
+      function localSnapshot() {
         // Collect research state from localStorage drafts, falling back to the
         // server-rendered state for any ticker/field the user did NOT edit this
         // session. Without this fallback, saving would blank thesis/note/plan for
@@ -9088,56 +9115,14 @@
             reduce_zone: planRec ? (planRec.reduce_zone || "") : (srv.reduce_zone || ""),
             stop_loss: planRec ? (planRec.stop_loss || "") : (srv.stop_loss || ""),
             earnings_questions: pick(earningsQuestions, sym, srv.earnings_questions || []),
-            position: pick(positions, sym, srv.position || {}),
+            position: positions && positions[sym] ? window.positionDraft(sym, positions[sym]) : (srv.position || {}),
             post_earnings_review: pick(postEarnings, sym, srv.post_earnings_review || {})
           };
         });
 
-        // The server accepts only the per-installation credential embedded at
-        // report generation time. It keeps arbitrary local HTML pages from
-        // writing research state through the loopback API.
-        var localApiToken = {{ local_api_token | tojson }};
-        if (!localApiToken) {
-          saveStatus.textContent = "此報表沒有本機同步憑證，請重新執行 run_daily.py";
-          saveStatus.className = "save-status is-local";
-          saveBtn.disabled = false;
-          return;
-        }
-
-        // Send to API
-        var payload = { research_state: { version: 2, tickers: researchState, trades: trades } };
-
-        fetch("http://127.0.0.1:8765/api/save-research-state", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Stock-Daily-Token": localApiToken
-          },
-          body: JSON.stringify(payload)
-        })
-          .then(function (response) {
-            if (response.ok) return response.json();
-            throw new Error("API response: " + response.status);
-          })
-          .then(function (data) {
-            Object.keys(data.review_metadata || {}).forEach(function (sym) {
-              var saved = data.review_metadata[sym];
-              if (serverState[sym]) {
-                serverState[sym].review_status = saved.review_status;
-                serverState[sym].last_reviewed_at = saved.last_reviewed_at;
-              }
-            });
-            saveStatus.textContent = data.message || "已同步資料庫";
-            saveStatus.className = "save-status is-ok";
-            saveBtn.disabled = false;
-          })
-          .catch(function (error) {
-            console.error("Save error:", error);
-            saveStatus.textContent = "僅儲存於本機，資料庫未同步：" + error.message;
-            saveStatus.className = "save-status is-local";
-            saveBtn.disabled = false;
-          });
-      });
+        return {tickers: researchState, trades: trades};
+      }
+      {% include 'research_sync.js.j2' %}
     })();
 
     // The free-data strategy screener follows the global market switch and
@@ -9187,6 +9172,27 @@
         activeMarket = (event.detail || {}).market || "us";
         panels.forEach(syncRows);
       });
+    })();
+    (function () {
+      function show(market) {
+        document.querySelectorAll("[data-funnel-market]").forEach(function (el) { el.hidden = el.dataset.funnelMarket !== market; });
+      }
+      var current = "us";
+      try { current = localStorage.getItem("stock-daily-market-tab") || "us"; } catch (e) {}
+      show(current);
+      document.addEventListener("stock-daily:market", function (e) { show(e.detail.market); });
+      function reveal(link) {
+        var node = document.getElementById(link.slice(1));
+        if (!node) return;
+        for (var parent=node; parent; parent=parent.parentElement) {
+          if (parent.tagName === "DETAILS") parent.open = true;
+        }
+      }
+      document.addEventListener("click", function(e) {
+        var link=e.target.closest('a[href^="#"]');
+        if (link) reveal(link.hash);
+      });
+      if (location.hash) reveal(location.hash);
     })();
     // The US-only 10MA reference follows the shared market selector.
     (function () {
