@@ -5,14 +5,14 @@ description: "閱讀已生成的股票報表並撰寫或發布一分鐘 Daily �
 
 # Daily 日記解讀
 
-用繁體中文從完整報表選出當日最重要的決策資訊。操作前讀 `docs/daily-journal-review.md`；沿用其篇幅與證據要求，但其中的固定通知／排程時間不構成建立或修改 automation 的授權。
+用繁體中文依驗證後的 Daily 復盤證據選出當日最重要的決策資訊。操作前讀 `docs/daily-journal-review.md`；沿用其篇幅與證據要求，但其中的固定通知／排程時間不構成建立或修改 automation 的授權。
 
 以下路徑相對於專案根目錄。標準輸出位於 `reports/YYYY/MM/`，Daily 閱讀主檔在 `daily/YYYY/MM/`。自訂輸出目錄的路由應核對 `src/stock_daily_research/daily_journal.py`，不可假設也有獨立的 `daily/` 主檔。
 
 ## 先驗證再解讀
 
 1. 依使用者指定日期，或 Asia/Taipei 的今天，讀取 `logs/daily-run-status.json` 與同日 `-daily.json`。以 `src/stock_daily_research/report.py` 的 `ReportPaths`、`validate_report_paths` 驗證完整產物；先讀函式簽名及 `scripts/run_daily_resilient.py` 的既有呼叫。
-2. 記下驗證後的完整 `fingerprint`，閱讀同日 Markdown report、`-brief.txt` 與 Daily JSON，必要時比較前一份報表。狀態檔不能取代產物驗證。
+2. 記下驗證後的完整 `fingerprint`。先讀 Daily Markdown 主檔的集中曝險、近期財報、已觸發訊號、已記錄成交及同日 Daily JSON。追查或比較跨日時再讀完整報表或 `-brief.txt` 的相關段落。
 3. 缺檔或驗證失敗時，若任務包含產報／補跑，使用既有有界補跑指令；僅要求閱讀時回報缺少資料即可。
 
 ```sh

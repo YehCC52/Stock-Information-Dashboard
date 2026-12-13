@@ -32,8 +32,19 @@ async function verifyRows(page, expected, market) {
   assert.equal(await page.locator('[data-funnel-market]:visible:not([data-funnel-market="'+market+'"])').count(), 0);
   const queue = page.locator('#daily-summary [data-funnel-market="'+market+'"]');
   assert.equal(await queue.getAttribute('hidden'), null);
-  const queuedSymbols = await queue.locator('li a').allTextContents();
+  const queuedSymbols = await queue.locator('[data-action-symbol]').evaluateAll(rows => rows.map(row => row.dataset.actionSymbol));
   assert.equal(new Set(queuedSymbols).size, queuedSymbols.length, 'a ticker should occur once in the action queue');
+  assert.ok(queuedSymbols.every(symbol => expected[symbol] && bucket(expected[symbol].market) === market),
+    'action rows must all belong to the selected market');
+  const tab = page.locator('.market-tabs [aria-selected="true"]');
+  assert.equal(await tab.count(), 1);
+  assert.equal(await tab.getAttribute('data-market-tab'), market);
+  const tabPanel = page.locator('#' + await tab.getAttribute('aria-controls'));
+  assert.equal(await tabPanel.isVisible(), true);
+  assert.equal(await tabPanel.getAttribute('aria-labelledby'), await tab.getAttribute('id'));
+  assert.deepEqual(await page.locator('.toc a').evaluateAll(links => links.map(link => document.querySelector(link.hash)?.id)),
+    ['data-health-gate','morning-actions','portfolio-overview','strategy-screener','market-overview','earnings','trade-journal','tickers']);
+  assert.ok(await page.locator('.toc').evaluate(el => el.scrollWidth <= el.clientWidth), 'navigation should wrap without horizontal scrolling');
   const actual = await page.locator('#valuation-rows tr:visible').evaluateAll(rows => rows.map(row => ({
     symbol: row.dataset.symbol, market: row.dataset.market, delta: row.dataset.earningsDays,
     price: row.cells[1].textContent.trim(),
@@ -91,6 +102,35 @@ async function verifyPeriodSafety(page, expected) {
       assert.equal(await card.locator('.market-reading').count(), 0, `${symbol}: blocked plan leaked operator framework`);
       assert.ok((await card.innerText()).includes('資料未確認，暫停操作判斷'), `${symbol}: missing health execution warning`);
     }
+    if (correct.old_session) {
+      const health = page.locator('#data-health-gate [data-funnel-market="us"]');
+      assert.ok((await health.innerText()).includes('應有交易日 ' + correct.expected_session));
+      assert.ok((await health.locator('[data-market-price-lag]').innerText()).includes(correct.old_session));
+      assert.ok((await card.locator('[data-ticker-price-lag]').innerText()).includes(correct.expected_session));
+      const chart = card.locator('.price-structure');
+      const plot = chart.locator('svg.price-structure-svg');
+      if (!await chart.getAttribute('data-chart-rendered')) assert.equal(await plot.count(), 0, 'chart must render on demand');
+      if (!await chart.evaluate(node => node.open)) await chart.locator(':scope > summary').click();
+      await plot.waitFor({state: 'visible'});
+      assert.equal(await plot.locator('.price-line-close').count(), 1);
+      assert.ok(await plot.locator('.price-chart-tick').count() > 1);
+      assert.ok((await chart.locator('[data-chart-price-lag]').innerText()).includes(correct.expected_session));
+      assert.equal(await chart.locator('.price-chart-caption time').getAttribute('datetime'), correct.old_session);
+      assert.equal(await chart.locator('.price-chart-values dd').first().innerText(), correct.old_close);
+      assert.equal(await chart.locator('.price-level-pivot, .price-line-adam').count(), 0);
+      const history = chart.locator('.price-chart-history');
+      if (!await history.getAttribute('data-chart-rendered')) {
+        assert.equal(await history.locator('tbody tr').count(), 0, 'daily rows must render on demand');
+      }
+      await history.locator('summary').click();
+      await history.locator('tbody tr').first().waitFor({state: 'visible'});
+      assert.equal(await history.locator('tbody tr').count(), 60, 'expand/collapse must preserve one row per day');
+      assert.equal(await history.locator('tbody tr').first().locator('th').innerText(), correct.old_session);
+      assert.equal(await history.locator('tbody tr').first().locator('td').first().innerText(), correct.old_close);
+      await history.locator('summary').click();
+    } else {
+      assert.equal(await card.locator('[data-ticker-price-lag], [data-chart-price-lag]').count(), 0);
+    }
   }
 }
 
@@ -112,8 +152,24 @@ async function verifySma10(page, testCase) {
   assert.equal(await entry.isVisible(), true, 'entry and reduction references must coexist');
   assert.match(await entry.locator('[data-entry-check="breakout"]').innerText(), /突破進場/);
   assert.match(await entry.locator('[data-entry-check="pullback"]').innerText(), /回檔進場/);
+  const actions = page.locator('#market-actions-us');
+  const googlAction = actions.locator('[data-action-symbol="GOOGL"]');
+  assert.equal(await googlAction.count(), 1);
+  assert.equal(await googlAction.locator('xpath=ancestor::div[@data-action-list]').getAttribute('data-action-list'), 'holding');
+  assert.match(await googlAction.locator('[data-action-reason="10MA 減碼參考"]').textContent(), /連續兩個交易日收盤跌破/);
+  assert.equal(await googlAction.locator('[data-action-reason="右側加碼檢查"]').count(), 1);
+  assert.equal(await actions.locator('[data-action-symbol="TSLA"] [data-action-reason="10MA 減碼參考"]').count(), 0);
+  await page.selectOption('#strategy-screen-select', 'unusual');
+  const unusual = page.locator('[data-strategy-panel="unusual"] [data-symbol="GOOGL"]');
+  assert.equal(await unusual.locator('[data-strategy-score]').innerText(), '55');
+  assert.match(await unusual.locator('[data-strategy-score]').getAttribute('class'), /strategy-score-neutral/);
+  assert.doesNotMatch(await unusual.locator('[data-strategy-score]').getAttribute('class'), /health-tone/);
+  assert.match(await unusual.locator('[data-health-score]').innerText(), /^健診 \d+$/);
+  await page.selectOption('#strategy-screen-select', 'overall');
   const tsla = clean(await group.locator('[data-sma10-symbol="TSLA"]').innerText());
   assert.ok(tsla.includes('來源衝突'));
+  assert.ok(tsla.includes('1.00%，價格口徑待核對'));
+  assert.ok(tsla.includes('yahoo 100.0000（拆股調整）') && tsla.includes('nasdaq 99.0000（口徑待確認）'));
   assert.ok(!tsla.includes('10MA 100.00'), 'unverified 10MA must not be shown as actionable');
 }
 

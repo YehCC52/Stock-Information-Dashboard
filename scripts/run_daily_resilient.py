@@ -65,7 +65,7 @@ HISTORICAL_NEWS_REFRESH_MARKERS = (
 )
 CORE_DATA_PROBE_URLS = (
     "https://query1.finance.yahoo.com/v8/finance/chart/SPY?range=1d&interval=1d",
-    "https://api.nasdaq.com/api/quote/SPY/summary?assetclass=stocks",
+    "https://api.nasdaq.com/api/quote/AAPL/historical?assetclass=stocks&limit=1",
     "https://www.twse.com.tw/",
     "https://api.kraken.com/0/public/Time",
 )
@@ -361,7 +361,8 @@ def _completed_for_morning_window(status: dict[str, object], report_date: date) 
 def _run_once(report_date: date, *, offline: bool, timeout_seconds: int) -> str:
     if not offline and not _network_ready():
         print(
-            "核心資料來源 HTTPS 連線暫時不可用；略過耗時線上抓取，直接進入有日期快取備援。",
+            f"{datetime.now(TIMEZONE).isoformat(timespec='seconds')} "
+            "核心資料來源 HTTPS 連線暫時不可用；略過本次線上抓取，使用有日期的快取。",
             file=sys.stderr,
         )
         return "failed"

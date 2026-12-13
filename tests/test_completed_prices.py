@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -119,6 +119,37 @@ def test_legacy_open_candle_is_not_replayed_from_cache(tmp_path):
         assert result.valuation.metrics["last_close"] == 100
 
 
+def test_latest_verified_cache_beats_lagging_source_with_newer_snapshot_label(tmp_path):
+    from stock_daily_research.runner import _apply_valuation_fallbacks
+
+    ticker = TickerConfig("AVGO", "Broadcom")
+    at = datetime.fromisoformat("2026-12-12T08:00:00+08:00")
+    lagging = ValuationSnapshot(
+        "AVGO", at.date(), "yfinance",
+        {"last_close": 100, "price_history_as_of_date": "2026-12-10", "market_cap": 2e9},
+        at,
+    )
+    fresh = ValuationSnapshot(
+        "AVGO", date(2026, 12, 11), "Nasdaq",
+        {"last_close": 106, "price_history_as_of_date": "2026-12-11", "price_history_complete": True},
+        at - timedelta(hours=1),
+    )
+    pending = replace(lagging, source="partial", metrics={
+        "last_close": 123, "price_history_as_of_date": "2026-12-11", "price_history_complete": False,
+    })
+    with init_db(tmp_path / "db.sqlite3") as conn:
+        for snapshot in (lagging, fresh, pending):
+            save_valuation(conn, snapshot)
+        for incoming in (None, lagging, pending):
+            result, = _apply_valuation_fallbacks(
+                conn, [TickerReport(ticker, [], [], incoming, None)], at.date(), known_at=at,
+            )
+            assert result.valuation.source == "Nasdaq"
+            assert result.valuation.metrics["last_close"] == 106
+            if incoming is lagging:
+                assert result.valuation.metrics["fundamentals_as_of_dates"]["market_cap"] == "2026-12-12"
+
+
 def test_coinbase_failure_uses_independent_kraken_without_fundamentals(monkeypatch):
     import stock_daily_research.runner as runner
     ticker = TickerConfig("BTC-USD", "Bitcoin", market="crypto", has_fundamentals=False)
@@ -231,6 +262,7 @@ def test_morning_cache_cannot_reuse_price_from_before_new_us_close(tmp_path, mon
     monkeypatch.setattr(storage, "datetime", Clock)
     monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
     monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: False)
+    monkeypatch.setattr(runner, "_nasdaq_history_available", lambda: False)
     monkeypatch.setattr(runner, "get_or_create_local_api_token", lambda: "test")
     old = ValuationSnapshot("META", date(2026,11,5), "yfinance", {
         "last_close": 100, "price_history_as_of_date": "2026-11-04", "technical_history_version": 4,

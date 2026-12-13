@@ -34,6 +34,7 @@ def _assume_yahoo_dns_is_available(monkeypatch):
     """Keep runner tests deterministic; health-check behavior has its own tests."""
     monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: True)
     monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: True)
+    monkeypatch.setattr(runner, "_nasdaq_history_available", lambda: False)
     # Availability is not a mock response. Unspecified fallbacks must never
     # silently reach real exchanges and make the outcome depend on DNS.
     def unavailable(*args, **kwargs):
@@ -56,6 +57,19 @@ def _reject_uncontrolled_http_requests(monkeypatch):
     monkeypatch.setattr(requests.sessions.Session, "request", blocked)
     yield
     assert not attempted, f"Provider exceptions must not hide unintended HTTP calls: {attempted}"
+
+
+@pytest.fixture
+def friday_after_us_close(monkeypatch):
+    observed = datetime(2026, 12, 11, 22, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return observed.astimezone(tz) if tz else observed.replace(tzinfo=None)
+
+    monkeypatch.setattr(runner, "datetime", Clock)
+    return observed
 
 
 def test_right_side_history_status_requires_execution_ready() -> None:
@@ -270,9 +284,11 @@ def test_historical_report_uses_bounded_price_history_and_skips_current_only_sou
 def test_yahoo_health_failure_does_not_disable_current_nasdaq_fundamentals(
     tmp_path: Path,
     monkeypatch,
+    friday_after_us_close,
 ) -> None:
     config_path = _write_config(tmp_path)
-    today = datetime.now(timezone.utc).date()
+    observed = friday_after_us_close
+    today = observed.date()
     monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
     monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: True)
     price = ValuationSnapshot(
@@ -289,7 +305,7 @@ def test_yahoo_health_failure_does_not_disable_current_nasdaq_fundamentals(
             "forward_eps": None,
             "analyst_target_mean": None,
         },
-        retrieved_at=datetime.now(timezone.utc),
+        retrieved_at=observed,
     )
     fundamentals = ValuationSnapshot(
         ticker="NVDA",
@@ -303,7 +319,7 @@ def test_yahoo_health_failure_does_not_disable_current_nasdaq_fundamentals(
             "forward_eps": 5.0,
             "analyst_target_mean": 120.0,
         },
-        retrieved_at=datetime.now(timezone.utc),
+        retrieved_at=observed,
     )
     monkeypatch.setattr(runner, "fetch_nasdaq_us_price_valuation", lambda *_args, **_kwargs: price)
     monkeypatch.setattr(runner, "fetch_nasdaq_us_fundamentals", lambda *_args, **_kwargs: fundamentals)
@@ -1503,10 +1519,10 @@ def test_run_daily_rejects_stale_price_fallback_after_provider_outage(tmp_path: 
     assert any("估值備援資料已過期" in warning for warning in item.warnings)
 
 
-def test_run_daily_derives_revenue_revisions_from_valuation_history(tmp_path: Path, monkeypatch) -> None:
+def test_run_daily_derives_revenue_revisions_from_valuation_history(tmp_path: Path, monkeypatch, friday_after_us_close) -> None:
     config_path = _write_config(tmp_path)
     db_path = tmp_path / "stock.sqlite3"
-    today = datetime.now(timezone.utc).date()
+    today = friday_after_us_close.date()
     previous_date = today - timedelta(days=30)
     monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: False)
     previous = ValuationSnapshot(
@@ -1599,10 +1615,10 @@ def test_has_usable_valuation_requires_last_close() -> None:
     assert _has_usable_valuation({}) is False
 
 
-def test_valuation_retry_succeeds_on_third_attempt(tmp_path: Path, monkeypatch) -> None:
+def test_valuation_retry_succeeds_on_third_attempt(tmp_path: Path, monkeypatch, friday_after_us_close) -> None:
     config_path = _write_config(tmp_path)
     db_path = tmp_path / "stock.sqlite3"
-    today = datetime.now(timezone.utc).date()
+    today = friday_after_us_close.date()
     monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: False)
     attempts = {"count": 0}
 

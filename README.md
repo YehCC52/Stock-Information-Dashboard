@@ -16,7 +16,7 @@ This project is built for personal research workflow only. It is not investment 
 - Macro calendar reliability: official BLS selected releases, BLS/FOMC fallback schedules, cached macro events, and optional manual events
 - Auditable right-side backtest with next-session execution, market costs, separate US/Taiwan/crypto portfolios, out-of-sample metrics, and deterministic replay verification
 - Interactive HTML dashboard with search, filters, pins, notes, tags, checklist status, compare mode, exports, and work modes
-- Morning workflow blocks: Today's Focus, My Book Today, overnight / premarket movers, catalyst list, post-earnings scoreboard, sector leadership, thesis state / trigger, and position view
+- Market-scoped daily actions, portfolio risk, a strategy screener, and supporting price, earnings, news, and research evidence
 - RSI 14 technical indicator and rule-based alerts
 - Free Fear & Greed style market sentiment proxy using SPY, QQQ, VIX, and HYG/LQD
 - Optional Telegram daily summary
@@ -123,11 +123,17 @@ Outputs:
 
 ### 每日報表怎麼看
 
-1. 選擇市場，先看「資料健康」的有效收盤數與交易日。管線紀錄可展開查閱，缺少選用的 Forward P/E 不會單獨觸發警示。
-2. 「今日行動清單」按股票合併處理理由。交易規則警示涵蓋價格異常、極端估值、停損逼近及七日內財報。
+1. 選擇市場，先看「資料健康」的有效收盤數與交易日。美股缺少最新完整收盤時，會分別嘗試 Nasdaq 歷史日線與 Yahoo Chart，沿用公司欄位各自的來源及日期。行情未確認時暫停操作價位與部位估算。管線紀錄可展開查閱。
+2. 「今日行動清單」分為「持倉風控」與「觀察股訊號」，每個市場同一檔只顯示一列。估算停損、財報、10MA 減碼及右側加碼檢查各有理由。桌面並排，手機上下排列，每欄前四檔直接顯示，其餘可展開。
 3. 「組合曝險與持股總覽」顯示當前市場的持股、停損風險及跳空壓力。展開明細可看估算依據、族群與損益。
 
+導覽有八個入口，依序為資料健康、今日行動、組合與持股、策略選股、盤勢、財報、交易日誌與個股。策略雷達的綜合排行顯示五維健診分。子策略以中性色顯示策略分，健診分旁帶有各自的顏色。風險優先的分數愈高愈需檢視。
+
+個股的「價量結構」提供交易日、幣別、收盤、均線與成交量。展開圖表或逐日明細時才從報表內的資料繪圖與填表，可離線使用。
+
 未設停損的部位先用進場均價減兩倍 ATR 估算，再依序取低於參考價的 20MA 或 60MA。估算只用於風控。跳空壓力在停損風險上加一個 ATR 或部位市值 3% 的較大值。缺少必要資料時，剩餘風險額度顯示待確認。至少 20 組同市場對齊日報酬的相關係數高於 0.85 時，系統合併相連的部位，扣除已持有與規劃訂單占用的額度。`settings.portfolio.max_correlated_weight` 預設為同市場已投資市值的 25%。
+
+持股總覽分開顯示正式停損狀態、已觸及估算參考位和收盤待核對。未實現虧損達 20% 的部位顯示結構修復進度與反彈壓力參考。集中曝險與財報窗口用於持倉處理順序。
 
 單日價格變動達 ±40% 時會標記拆併股或代號沿用，並隔離價格斷點。已公告的拆併股依持倉計價日換算股數與每股成本。舊持倉若無法確定計價日，可在個股「管理」中補填。
 
@@ -138,6 +144,8 @@ Outputs:
 `settings.sma10` 設定 15 檔美股監控名單，包含 AAOI（Applied Optoelectronics）與 LITE。優先追蹤 GOOGL、CRWD、PLTR、TSLA、SPCX，報表依原有右側評分排序，並顯示突破、回檔及執行條件。10MA 僅供持倉風險與減碼觀察。收盤首次跌破時提示觀察，連續兩日跌破時提示評估減碼，第三日後持續觀察。2% 提示只表示價格接近均線。
 
 系統保留 Yahoo 與 Nasdaq 各自的來源觀察、價格日期及修正紀錄。兩個來源的收盤價須落在設定的容許差內，且對連續跌破的判定一致。交易日、證券身分、OHLCV 和拆股狀態也須通過檢查，才顯示 10MA 減碼參考。Yahoo `Close` 採拆股調整口徑。遇拆股時，只使用拆股後的完整日線。只取得單一有效來源時，保留具來源與交易日的收盤價，並暫停 10MA 減碼參考。過期、衝突或資料不足時顯示原因。線上重試會重新抓取上一輪有衝突的標的。SPCX 的 SpaceX 資料依 2026-06-12 的上市日區分。
+
+雙來源 10MA 差距超過 0.5% 時，報表列出兩個均線及其價格口徑並暫停減碼參考。兩條均線的差距以較高者為分母，逐日收盤價仍須各自通過既有容許差。
 
 隨日報輸出 `reports/YYYY/MM/YYYY-MM-DD-sma10.json` 與 `-sma10.csv`，產物檢查會驗證兩個檔案屬於同一版報表。同日改發暫不可用通知或停用監控時，原有匯出會同步改為空白訊號清單。資料日是最新已完成美股交易日，每輪跌破只記一次事件。歷史重播依報表時區截點讀取行情、事件和執行紀錄。`history_sessions` 控制訊號往前計算的交易日數，雙來源覆蓋另以 60 筆收盤為驗收基準。JSON 與畫面顯示最近五個交易日的完整驗證次數。可用以下指令查詢紀錄或備份資料庫。
 
@@ -150,11 +158,11 @@ python -m stock_daily_research.sma10_cli backup --output data/backups/stock_dail
 
 macOS 排程沿用現有每半小時檢查；報表保存在本機，不新增推播。Mac 關機或睡眠時無法保證 08:00 完成，喚醒後會補跑。Yahoo 為非官方資料來源，服務與授權可能變動；離線時只使用保留原始日期的快取。
 
-每次產生 report 也會產生一分鐘 Daily 日記，可從報表上方「Daily 重點日記」開啟。只保留一句結論、最多三個重點與一個下一步；閱讀解讀目標 150～220 字元，上限 300 字元。完整指標、新聞、各市場清單與來源證據留在 report，日記另顯示資料日期。
+每次產生 report 也會產生一分鐘 Daily 日記，可從報表上方「Daily 重點日記」開啟。正文包含一句結論、最多三個重點與一個下一步，閱讀解讀目標 150～220 字元、上限 300 字元。復盤明細依市場列出集中曝險、持倉近期財報、新訊號與已記錄成交。HTML 預設收合，Markdown 可直接讀取相同欄位。
 
 使用標準 `reports/YYYY/MM/` 產報時，HTML／Markdown 日記主檔放在 `daily/YYYY/MM/`；報表內原有入口自動轉向這一份，保留通往完整 report 與個股卡片的相對連結。頁尾標示版本與解讀時間，開啟的新版分頁會每分鐘及回到前景時更新。產報與解讀共用發布鎖；僅更新擷取時間會保留解讀，實際證據變動才顯示解讀待更新。
 
-日記的規則整理可離線產生；Codex 每日閱讀後可補上「今日解讀」。解讀會綁定讀過的報表指紋；報表更新後不在日記重複展示舊解讀，僅顯示本版簡短重點；舊文字仍保留在驗證 JSON，待重新閱讀才發布最新解讀。手動發布解讀時，先讀同日完整 report 與 `-daily.json`，記下 `fingerprint`，再執行：
+日記的規則整理可離線產生。Codex 可補上「今日解讀」，並將解讀綁定讀過的報表指紋。證據變動時，日記顯示本版簡短重點並提示解讀待更新。手動發布解讀時，先讀同日 Daily Markdown 與已驗證的 `-daily.json`，記下 `fingerprint`，再執行下列指令。
 
 ```sh
 .venv/bin/python scripts/update_daily_review.py --date 2026-10-28 --review-file /tmp/daily-review.txt --fingerprint <讀取時的指紋>

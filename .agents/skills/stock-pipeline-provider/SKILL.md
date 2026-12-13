@@ -63,7 +63,7 @@ Check asset capabilities before a request:
 - Prefer fresh SQLite cache before network. The valuation cache currently uses a four-hour TTL.
 - Save current valid data before deriving report signals.
 - Last-known-good fallback must keep its original source and as-of date.
-- Never relabel stale fallback as current data.
+- Show fallback prices with their original completed-session date. For missing or lagging US closes, check Nasdaq history separately from its fundamentals endpoint and Yahoo, then use eligible Yahoo Chart fallback. When reading a price from SQLite, order eligible candidates by the completed price session at the cutoff. Carry company fields with their own source, observation date, and financial period.
 - Avoid repeated requests when the upstream source cannot provide that asset class.
 - One failed ticker must not discard successful results for other tickers.
 - For US 10MA, retain each source's price and adjustment basis. Keep SPCX's SpaceX identity separate from the former ETF. Retry the prior run's conflicting symbols on the next online attempt. Offline replay may read enabled Alpha Vantage observations and split evidence available by the report cutoff.

@@ -160,6 +160,7 @@ def period_safety_case(root: Path):
                  "forbidden": ["下一財年", "預估轉盈"]},
         "ANNUAL": {"eps": "TTM 5.00／下一財年 6.00", "pe": "16.67 下一財年"},
         "LEGACY": {"eps": "TTM 5.00", "pe": "20.00 TTM", "blocked": True,
+                   "old_session": "2026-11-04", "expected_session": "2026-11-05", "old_close": "100.00",
                    "forbidden": ["999", "9999", "預估轉盈"]},
     }}
 
@@ -181,13 +182,18 @@ def sma10_safety_case(root: Path):
                    "sma_20": 95.0, "sma_60": 90.0, "sma_120": 80.0,
                    "rsi_14": 50.0, "price_basis": "completed_daily_close",
                    "price_history_as_of_date": day.isoformat(), "technical_history_version": 4}
+        if ticker.symbol == "GOOGL":
+            metrics["volume_vs_20d"] = 2.0
         items.append(TickerReport(ticker, [], [], ValuationSnapshot(ticker.symbol, day,
                                   "Synthetic acceptance only", metrics, at), None))
     rows = []
     for symbol in symbols:
         if symbol == "TSLA":
             rows.append({"symbol": symbol, "quality": "SOURCE_CONFLICT", "signal": "SIGNAL_UNAVAILABLE",
-                         "reason": "同日收盤價來源衝突，暫停減碼參考", "as_of_date": day.isoformat(), "close": 100.0})
+                         "reason": "雙來源 10MA 相差 1.00%，價格口徑待核對，暫停減碼參考",
+                         "as_of_date": day.isoformat(), "close": 100.0, "comparison_basis_review": True,
+                         "comparison_sma10": [{"source": "yahoo", "basis": "SPLIT_ADJUSTED", "average": 100.0},
+                                              {"source": "nasdaq", "basis": "UNKNOWN", "average": 99.0}]})
         else:
             is_reduce = symbol == "GOOGL"
             rows.append({"symbol": symbol, "quality": "VERIFIED", "as_of_date": day.isoformat(),

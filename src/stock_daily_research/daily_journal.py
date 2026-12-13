@@ -17,7 +17,8 @@ from zoneinfo import ZoneInfo
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
-from .models import DailyReport
+from .market_sessions import completed_market_sessions_between, execution_price_integrity, is_market_session
+from .models import DailyReport, TickerReport
 
 
 MARKETS = (("us", "美股"), ("taiwan", "台股"), ("crypto", "加密資產"))
@@ -79,14 +80,84 @@ def _changes(report: DailyReport) -> list[dict[str, str]]:
     return [row for _, row in ranked[:4]]
 
 
+def _new_holding_signals(holdings: list[TickerReport], prices: dict, monitor: dict) -> list[dict[str, str]]:
+    symbols = {item.ticker.symbol for item in holdings}
+    signals = []
+    for row in monitor.get("rows", []):
+        symbol = row["symbol"]
+        if symbol not in symbols or row["quality"] != "VERIFIED":
+            continue
+        first_break = (row.get("consecutive_below_days") == 1 and row.get("streak_is_exact")
+                       and row.get("signal") == "HOLD_WATCH")
+        if first_break or row.get("event_on_target_date"):
+            signals.append({"headline": f"{symbol}｜10MA 持倉風險",
+                            "detail": f"{row['as_of_date']} · {row['reason']}",
+                            "anchor": f"#ticker-{symbol.lower()}"})
+
+    for item in holdings:
+        symbol = item.ticker.symbol
+        if not prices[symbol]["passed"]:
+            continue
+        metrics = item.valuation.metrics
+        dates = metrics.get("chart_dates_60")
+        closes = metrics.get("chart_close_60")
+        if not isinstance(dates, list) or not isinstance(closes, list) or len(dates) != len(closes) or len(dates) < 2:
+            continue
+        previous, day = (date.fromisoformat(str(value)[:10]) for value in dates[-2:])
+        market = item.ticker.market
+        if not is_market_session(previous, market) or completed_market_sessions_between(previous, day, market=market):
+            continue
+        before, now = (_number(value) for value in closes[-2:])
+        if not before or not now:
+            continue
+        broken = []
+        for period in (20, 60):
+            averages = metrics.get(f"chart_sma{period}_60")
+            if not isinstance(averages, list) or len(averages) != len(dates):
+                continue
+            old_ma, new_ma = (_number(value) for value in averages[-2:])
+            if old_ma and new_ma and before >= old_ma and now < new_ma:
+                broken.append(f"{period}MA {item.ticker.currency} {new_ma:,.2f}")
+        if broken:
+            signals.append({"headline": f"{symbol}｜收盤新跌破均線",
+                            "detail": f"{day} · 收盤 {now:,.2f} · {'、'.join(broken)}",
+                            "anchor": f"#ticker-{symbol.lower()}"})
+    return signals
+
+
+def _dated_executions(report: DailyReport, market: str, prices: dict) -> list[dict[str, object]]:
+    from .report import _market_bucket, _normalized_trade_fills
+
+    executions = []
+    for trade in report.trade_journal:
+        if trade.status not in {"open", "closed"} or _market_bucket(trade.market) != market:
+            continue
+        completed_date = prices[trade.ticker]["expected_date"]
+        for fill in _normalized_trade_fills(trade):
+            if (not fill.fill_date or fill.fill_date not in {report.report_date, completed_date}
+                    or not is_market_session(fill.fill_date, trade.market)):
+                continue
+            price, shares = _number(fill.price), _number(fill.shares)
+            if not price or price <= 0 or not shares or shares <= 0:
+                continue
+            executions.append({"date": fill.fill_date.isoformat(), "symbol": trade.ticker,
+                               "side": fill.side, "price": price, "shares": shares,
+                               "currency": trade.currency})
+    return sorted(executions, key=lambda row: (row["date"], row["symbol"]))
+
+
 def build_daily_journal(report: DailyReport) -> dict[str, object]:
     # Local import keeps the report writer and this derived view independent.
     from .report import (
         _daily_summary_reasons, _market_bucket, data_quality_overview,
         format_twn_datetime, morning_actions, important_news,
         taiwan_market_pulse_view, todays_focus, earnings_delta, earnings_display,
+        holding_risk_reviews, portfolio_risk_overview, sma10_monitor_view, strategy_screener,
     )
     report_zone = ZoneInfo(getattr(report.settings, "report_timezone", "Asia/Taipei"))
+    monitor = sma10_monitor_view(report)
+    holding_reviews = holding_risk_reviews(report, portfolio_risk_overview(report), monitor)
+    breakout = next(group["rows"] for group in strategy_screener(report)["strategies"] if group["key"] == "breakout")
 
     markets: list[dict[str, object]] = []
     for key, label in MARKETS:
@@ -98,7 +169,7 @@ def build_daily_journal(report: DailyReport) -> dict[str, object]:
             research_states={s: p for s, p in report.research_states.items() if s in symbols},
             trade_journal=[t for t in report.trade_journal if t.ticker in symbols],
         )
-        actions = morning_actions(scoped)
+        actions = morning_actions(scoped, limit=None)
         priorities = [{
             "headline": str(a["display_headline"]),
             "detail": str(a["display_detail"]),
@@ -116,7 +187,6 @@ def build_daily_journal(report: DailyReport) -> dict[str, object]:
             ("no_action_before_event", "事件前暫停", "等財報或事件結果，再檢查原先假設。"),
             ("avoid_chase", "避免追高", "等待價格回到計畫區間，再確認風險。"),
             ("pullback_setup", "回檔觀察", "核對支撐、量能與失效條件；候選尚不等於進場。"),
-            ("review_first", "優先研究", "先讀新聞與個股證據，再補齊觀察計畫。"),
         ):
             for row in focus.get(bucket, [])[:1]:
                 symbol = row["item"].ticker.symbol
@@ -126,34 +196,28 @@ def build_daily_journal(report: DailyReport) -> dict[str, object]:
                     "action": action, "anchor": f"#ticker-{symbol.lower()}",
                 })
         holdings = [item for item in items if item.ticker.position.status == "holding"]
-        risks: list[dict[str, str]] = []
-        concentrations: set[str] = set()
-        for item in holdings:
-            pos, symbol = item.ticker.position, item.ticker.symbol
-            parts: list[str] = []
-            if not pos.stop_loss:
-                parts.append("尚未設定停損價，無法完整估算停損風險")
-            weight = _number(pos.portfolio_weight)
-            cap = getattr(getattr(report.settings, "portfolio", None), "max_single_weight", None) or 15.0
-            if weight is not None and weight > cap:
-                concentrations.add(symbol)
-                parts.append(f"部位比重 {weight:.1f}%，高於單一部位參考上限 {cap:g}%")
-            if parts:
-                risks.append({"headline": symbol, "detail": "；".join(parts),
-                              "action": "先確認部位比重與可承受損失，再考慮增加曝險。",
-                              "anchor": f"#ticker-{symbol.lower()}"})
-        risks.sort(key=lambda row: row["headline"] not in concentrations)
+        review = holding_reviews[key]
+        risks = []
+        for row in review["priority"]:
+            details = [reason for flag, reason in zip(row["flags"], row["reasons"])
+                       if flag in {"single_weight", "estimated_breach", "formal_alert", "repair"}]
+            if details:
+                risks.append({"headline": row["symbol"], "detail": "；".join(details), "anchor": row["anchor"]})
+        groups = [{"headline": f"高相關集中 · {'、'.join(group['symbols'])}",
+                   "detail": f"曝險 {group['weight']:.2f}%／上限 {group['limit']:g}%", "anchor": "#portfolio-overview"}
+                  for group in sorted(review["groups"], key=lambda group: (-group["weight"], group["symbols"]))]
         priced = [item for item in items if item.valuation and
                   (_number(item.valuation.metrics.get("last_close")) or 0) > 0]
-        dates = sorted({str(item.valuation.metrics.get("price_history_as_of_date") or item.valuation.as_of_date)
-                        for item in priced})
+        prices = {item.ticker.symbol: execution_price_integrity(report, item) for item in items}
+        verified_prices = sum(guard["passed"] for guard in prices.values())
+        dates = sorted({guard["price_date"].isoformat() for guard in prices.values() if guard["price_date"]})
         quality = data_quality_overview(scoped)
         if not items:
             takeaway = "此市場尚未設定觀察標的。"
         elif not priced:
             takeaway = "缺少可用價格，先補齊資料；目前無法判斷市場狀態。"
-        elif len(priced) < len(items):
-            takeaway = f"有 {len(items)-len(priced)} 檔缺少價格；先處理資料缺漏，再確認決策。"
+        elif verified_prices < len(items):
+            takeaway = f"有 {len(items)-verified_prices} 檔收盤待確認，先核對行情日期和來源。"
         elif actions:
             takeaway = f"有 {len(actions)} 項待確認事項，先看「{priorities[0]['headline']}」。"
         elif quality["flagged"]:
@@ -162,26 +226,38 @@ def build_daily_journal(report: DailyReport) -> dict[str, object]:
             takeaway = "目前可用資料未觸發優先事項，按既有計畫觀察。"
         pulse = taiwan_market_pulse_view(scoped) if key == "taiwan" else {}
         news: list[dict[str, str]] = []
-        for item, article, tier in important_news(scoped, limit=2):
+        for item, article, _tier in important_news(scoped, limit=2):
             if (article.published_at is None or article.published_at > report.generated_at
                     or article.published_at.astimezone(report_zone).date() > report.report_date):
                 continue
             url = article.url if article.url.startswith(("https://", "http://")) else ""
             news.append({"headline": f"{item.ticker.symbol}｜{article.title}",
                          "source": article.source, "date": article.published_at.isoformat(), "url": url})
-        events = [{"headline": f"{item.ticker.symbol}｜{earnings_display(item, report.report_date, report.generated_at)['label']} 財報",
-                   "detail": f"{earnings_display(item, report.report_date, report.generated_at)['detail']}；來源：{item.earnings.source}。",
-                   "anchor": f"#ticker-{item.ticker.symbol.lower()}"}
-                  for item in sorted(items, key=lambda i: i.earnings.earnings_date
-                                     if i.earnings and i.earnings.earnings_date else date.max)
-                  if item.ticker.has_earnings and item.earnings and item.earnings.earnings_date
-                  and 0 <= earnings_delta(item, report.report_date) <= 7][:3]
+        events = []
+        for item in holdings:
+            days = earnings_delta(item, report.report_date) if item.ticker.has_earnings else None
+            if days is None or not 0 <= days <= 7:
+                continue
+            event = earnings_display(item, report.report_date, report.generated_at)
+            events.append({"headline": f"{item.ticker.symbol}｜財報倒數 {days} 天",
+                           "detail": f"{event['label']} · {event['detail']} · {item.earnings.source}",
+                           "days": days, "anchor": f"#ticker-{item.ticker.symbol.lower()}"})
+        events.sort(key=lambda row: (row["days"], row["headline"]))
+        signals = _new_holding_signals(holdings, prices, monitor if key == "us" else {})
+        signals.extend({"headline": row["display_headline"], "detail": row["display_detail"], "anchor": row["anchor"]}
+                       for row in actions if row["label"] in {"Entry zone", "Add zone", "Reduce zone", "Plan stop"})
+        signals.extend({"headline": f"{row['ticker']}｜{row['breakout_status']}",
+                        "detail": f"RSI {row['rsi']:.2f} · {row['reason']}" if row["rsi"] is not None else row["reason"],
+                        "anchor": f"#{row['anchor']}"} for row in breakout if row["market"] == key)
         markets.append({
             "key": key, "label": label, "count": len(items), "priced": len(priced),
+            "verified_prices": verified_prices,
             "holdings": len(holdings), "data_dates": dates, "takeaway": takeaway,
             "sources": sorted({item.valuation.source for item in priced}),
-            "priorities": priorities, "risks": risks[:3], "candidates": candidates[:3],
+            "priorities": priorities, "risks": risks[:3], "candidates": candidates,
             "changes": _changes(scoped), "events": events, "news": news,
+            "review_rows": groups + risks + events + signals,
+            "executions": _dated_executions(scoped, key, prices),
             "quality": quality,
             "pulse": {"regime_label": str(pulse.get("state_label") or ""),
                       "regime_detail": str(pulse.get("state_action") or ""),
@@ -284,10 +360,12 @@ def compact_daily_brief(context: dict[str, object]) -> dict[str, object]:
         points.append({"text": text, "href": str(context["report_file"]) + anchor})
         seen.add(key)
 
-    unavailable = context.get("status") == "unavailable" or not any(m.get("priced") for m in markets)
+    unavailable = context.get("status") == "unavailable" or not any(
+        m.get("verified_prices", m.get("priced")) for m in markets
+    )
     if unavailable:
         conclusion = "缺少有效行情，今天先補齊資料。" if any(m.get("count") for m in markets) else "尚無可用資料或觀察標的。"
-        next_action = "先確認資料來源，再閱讀完整 report。"
+        next_action = "先核對行情日期與資料來源，再閱讀完整報表。"
     else:
         for market in markets:
             for row in market.get("risks", [])[:1]:
@@ -305,7 +383,7 @@ def compact_daily_brief(context: dict[str, object]) -> dict[str, object]:
         conclusion = "今天先核對持倉風險與重要變化。" if points else "本版未列出優先事項，按原有計畫觀察。"
         next_action = "先核對上述標的的原計畫與失效條件，再決定是否調整。"
     return {
-        "review": short_review if not unavailable else "", "conclusion": conclusion,
+        "review": short_review if context.get("status") != "unavailable" else "", "conclusion": conclusion,
         "points": points, "next_action": next_action,
         "data_note": "行情：" + "；".join(dates) if dates else "行情資料尚未取得。",
         "pending": bool(context.get("previous_review")) or bool(review and not short_review),

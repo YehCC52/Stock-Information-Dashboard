@@ -51,9 +51,10 @@ from .period_contract import (
 from .report_audit import valid_rsi
 from .market_sessions import (
     completed_market_sessions_between as _completed_market_sessions_between,
+    daily_bar_marked_incomplete,
     TAIWAN_MARKET_HOLIDAYS as _TAIWAN_MARKET_HOLIDAYS,
     US_MARKET_HOLIDAYS as _US_MARKET_HOLIDAYS,
-    is_market_session, market_calendar_known,
+    is_market_session, latest_completed_session_day, market_calendar_known,
 )
 from .report import (
     derive_portfolio_weights,
@@ -97,6 +98,7 @@ from .storage import (
 )
 from .valuation import (
     COINBASE_CRYPTO_PRICE_SOURCE,
+    NASDAQ_HISTORY_URL,
     NASDAQ_US_FUNDAMENTALS_SOURCE,
     NASDAQ_US_PRICE_SOURCE,
     TECHNICAL_HISTORY_VERSION,
@@ -251,7 +253,7 @@ def _yahoo_finance_available() -> bool:
 
 
 def _nasdaq_finance_available() -> bool:
-    """Check Nasdaq independently so a Yahoo outage cannot disable it."""
+    """Check the Nasdaq company-data endpoint independently of Yahoo."""
     try:
         response = requests.get(
             _NASDAQ_FINANCE_HEALTH_URL,
@@ -263,6 +265,22 @@ def _nasdaq_finance_available() -> bool:
         logger.info("Nasdaq public data health check failed", exc_info=True)
         return False
     return response.status_code == 200
+
+
+def _nasdaq_history_available() -> bool:
+    """Nasdaq's summary and historical endpoints can fail independently."""
+    try:
+        response = requests.get(
+            NASDAQ_HISTORY_URL.format(symbol="AAPL"),
+            params={"assetclass": "stocks", "limit": 1},
+            headers=_NASDAQ_FINANCE_HEADERS,
+            timeout=_NASDAQ_FINANCE_HEALTH_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        return bool(response.json()["data"]["tradesTable"]["rows"])
+    except (requests.RequestException, KeyError, TypeError, ValueError):
+        logger.info("Nasdaq public history health check failed", exc_info=True)
+        return False
 
 
 def _compact_global_warnings(warnings: list[str]) -> list[str]:
@@ -535,6 +553,10 @@ def run_daily(
     nasdaq_finance_available = (
         fetch_valuation and not offline and _nasdaq_finance_available()
     )
+    nasdaq_history_available = nasdaq_finance_available
+    if (fetch_valuation and not offline and not nasdaq_history_available
+            and any(ticker.market == "us" for ticker in config.tickers)):
+        nasdaq_history_available = _nasdaq_history_available()
     if fetch_valuation and not yahoo_finance_available and not offline:
         global_warnings.append(
             "Yahoo Finance 連線或暫時限流；已略過本次即時全域、估值與盤前更新，"
@@ -563,8 +585,7 @@ def run_daily(
         global_warnings.append("Market sentiment skipped because valuation fetching is disabled.")
     if fetch_valuation and not offline and not nasdaq_finance_available:
         global_warnings.append(
-            "Nasdaq 公開資料連線暫時不可用；已略過本次 Nasdaq 價格、基本面與財報日曆更新，"
-            "個股將使用保留原始日期的最近有效快取。"
+            "Nasdaq 公開資料連線暫時不可用；摘要端點驗證失敗，本次暫停 Nasdaq 基本面與財報日曆更新。"
         )
 
     telegram_notifier = None
@@ -624,6 +645,7 @@ def run_daily(
                     and (offline or valid_rsi(cached.metrics.get("rsi_14")))
                     and (cached.source not in _PRICE_ONLY_FALLBACK_SOURCES or not tc.has_fundamentals)
                     and cached.metrics.get("technical_history_version") == TECHNICAL_HISTORY_VERSION
+                    and not daily_bar_marked_incomplete(cached.metrics)
                     and "analyst_target_median" in cached.metrics
                     and isinstance(cached.metrics.get("chart_close_60"), list)
                     and len(cached.metrics["chart_close_60"]) >= 2
@@ -636,9 +658,8 @@ def run_daily(
                 ):
                     prefetched_valuations[tc.symbol] = cached
 
-        # Gate each provider independently.  A Yahoo outage must not disable
-        # Nasdaq fundamentals, while a failed Nasdaq health check must not fan
-        # out into one slow request per US ticker.
+        # A Yahoo outage must not disable Nasdaq, and a Nasdaq summary outage
+        # must not suppress a reachable historical-price endpoint.
         allow_live_yahoo_current_data = (
             fetch_valuation
             and not offline
@@ -657,7 +678,7 @@ def run_daily(
             signals_by_ticker=signals_by_ticker,
             fetch_news=fetch_news and not offline,
             fetch_valuation=yahoo_finance_available and is_current_report,
-            fetch_nasdaq_price_fallback=nasdaq_finance_available,
+            fetch_nasdaq_price_fallback=nasdaq_history_available,
             fetch_coinbase_crypto_price_fallback=fetch_valuation and not offline,
             # Prefer official TWSE/TPEx data during a Taiwan Yahoo outage.
             fetch_yahoo_chart_price_fallback=yahoo_finance_available,
@@ -1349,7 +1370,17 @@ def _apply_valuation_fallbacks(
 ) -> list[TickerReport]:
     result: list[TickerReport] = []
     for item in ticker_reports:
-        if item.valuation and _has_usable_valuation(item.valuation.metrics):
+        available = item.valuation
+        cutoff = None
+        if known_at is not None:
+            cutoff = (latest_completed_session_day(item.ticker.market, known_at)
+                      or last_completed_daily_date(item.ticker.market, known_at))
+        price_day = (
+            _valuation_price_date(available)
+            if available and _has_usable_valuation(available.metrics)
+            and not daily_bar_marked_incomplete(available.metrics) else None
+        )
+        if price_day is not None and (cutoff is None or price_day == cutoff):
             result.append(item)
             continue
 
@@ -1357,21 +1388,23 @@ def _apply_valuation_fallbacks(
             conn,
             item.ticker.symbol,
             before_or_on=report_date,
+            price_cutoff=cutoff,
         )
-        # Older versions could persist a still-open daily bar as a close.
-        while fallback is not None and (
-            not _has_usable_valuation(fallback.metrics)
-            or (known_at is not None and _valuation_price_date(fallback) > last_completed_daily_date(item.ticker.market, known_at))
-        ):
+        while fallback is not None and not _has_usable_valuation(fallback.metrics):
             fallback = load_latest_valuation_snapshot(
                 conn, item.ticker.symbol,
                 before_or_on=min(report_date, fallback.as_of_date-timedelta(days=1)),
+                price_cutoff=cutoff,
             )
-        if not fallback:
-            result.append(replace(item, valuation=None))
+        if fallback is None:
+            result.append(item if price_day is not None and price_day <= (cutoff or report_date)
+                          else replace(item, valuation=None))
             continue
 
         fallback_price_date = _valuation_price_date(fallback)
+        if price_day is not None and fallback_price_date <= price_day <= (cutoff or report_date):
+            result.append(item)
+            continue
         age_sessions = _completed_market_sessions_between(
             fallback_price_date,
             report_date,
@@ -1389,9 +1422,13 @@ def _apply_valuation_fallbacks(
             result.append(replace(item, warnings=warnings))
             continue
 
+        if available is not None and item.ticker.has_fundamentals:
+            fallback = _carry_price_fundamentals(
+                available, fallback, min(report_date, utc_timestamp(known_at).date()) if known_at else report_date,
+            )
         warnings = [
             *item.warnings,
-            f"Valuation fallback used: latest available {fallback.as_of_date.isoformat()} from {fallback.source}.",
+            f"Valuation fallback used: latest available {fallback_price_date.isoformat()} from {fallback.source}.",
         ]
         result.append(replace(item, valuation=fallback, warnings=warnings))
     return result
@@ -2166,6 +2203,85 @@ def _valuation_price_date(valuation: object) -> date:
     raise ValueError("Valuation fallback is missing a usable price date")
 
 
+def _carry_price_fundamentals(
+    previous: ValuationSnapshot, replacement: ValuationSnapshot, cutoff: date,
+) -> ValuationSnapshot:
+    """Carry dated company fields through a price-source change."""
+    metrics = previous.metrics
+    dates = metrics.get("fundamentals_as_of_dates") or {}
+    sources = metrics.get("fundamentals_sources") or {}
+    values = {}
+    for key in _FUNDAMENTAL_METRIC_KEYS:
+        value = metrics.get(key)
+        if value is None:
+            continue
+        try:
+            original_date = date.fromisoformat(str(dates.get(key, previous.as_of_date)))
+            original_source = sources.get(key, previous.source)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if original_source and original_date <= cutoff:
+            values[key] = (value, original_date, original_source)
+    replacement, _ = _merge_dated_fundamental_values(
+        replacement, values, metric_periods=metrics.get("metric_periods"),
+        reported_eps_periods=metrics.get("reported_eps_periods"), reported_eps_period=metrics.get("reported_eps_period"),
+        period_warnings=metrics.get("period_warnings"), observed_at=previous.retrieved_at,
+        metric_retrieved_at=metrics.get("fundamentals_retrieved_at"),
+    )
+    return replacement
+
+
+def _refresh_us_price(
+    ticker: TickerConfig,
+    valuation: ValuationSnapshot | None,
+    *, allow_nasdaq: bool,
+    allow_yahoo_chart: bool,
+    report_date: date | None,
+    known_at: datetime | None,
+) -> tuple[ValuationSnapshot | None, list[str]]:
+    """Repair missing or lagging US prices while keeping dated company data."""
+    now = datetime.now(timezone.utc)
+    observed_at = min(now, utc_timestamp(known_at)) if known_at else now
+    cutoff = last_completed_daily_date("us", observed_at)
+    if report_date is not None:
+        cutoff = min(cutoff, report_date)
+    price_day = (
+        _valuation_price_date(valuation) if valuation and _has_usable_valuation(valuation.metrics)
+        and not daily_bar_marked_incomplete(valuation.metrics) else None
+    )
+
+    warnings = []
+    providers = (
+        (allow_nasdaq, "Nasdaq 公開歷史日線", fetch_nasdaq_us_price_valuation),
+        (allow_yahoo_chart, "Yahoo Chart 公開日線", fetch_yahoo_chart_price_valuation),
+    )
+    for enabled, label, fetch in providers:
+        if not enabled:
+            continue
+        if (price_day is not None and price_day <= cutoff and is_market_session(price_day, "us")
+                and _completed_market_sessions_between(price_day, cutoff + timedelta(days=1), market="us") == 0):
+            break
+        try:
+            snapshot = fetch(ticker, as_of=cutoff)
+            supplied_day = _valuation_price_date(snapshot)
+        except Exception:
+            logger.warning("%s price fallback failed for %s", label, ticker.symbol, exc_info=True)
+            warnings.append(f"{label}暫時無法取得，繼續查找有日期的收盤資料。")
+            continue
+        if (not _has_usable_valuation(snapshot.metrics) or daily_bar_marked_incomplete(snapshot.metrics)
+                or supplied_day > cutoff
+                or not is_market_session(supplied_day, "us")
+                or (price_day is not None and price_day <= cutoff and supplied_day <= price_day)):
+            warnings.append(f"{label}未提供較新的完整收盤，保留原價格日期。")
+            continue
+        if valuation is not None and ticker.has_fundamentals:
+            field_cutoff = min(report_date or now.date(), now.date())
+            snapshot = _carry_price_fundamentals(valuation, snapshot, field_cutoff)
+        valuation, price_day = snapshot, supplied_day
+        warnings.append(f"已由{label}補齊美股收盤至 {price_day.isoformat()}。")
+    return valuation, warnings
+
+
 def _fetch_one_ticker(
     ticker: TickerConfig,
     *,
@@ -2303,78 +2419,13 @@ def _fetch_one_ticker(
             logger.warning("Yahoo chart fallback failed for %s", ticker.symbol, exc_info=True)
             warnings.append("Yahoo Chart 台股日線備援暫時無法取得；將嘗試交易所收盤價。")
 
-    if (
-        fetch_nasdaq_price_fallback
-        and ticker.market == "us"
-        and (valuation is None or not _has_usable_valuation(valuation.metrics))
-    ):
-        try:
-            valuation = fetch_nasdaq_us_price_valuation(ticker, as_of=price_fallback_as_of)
-            warnings.append("Yahoo Finance 不可用；已改用 Nasdaq 公開歷史日線補足美股價格。")
-        except Exception as exc:
-            logger.warning("Nasdaq price fallback failed for %s", ticker.symbol, exc_info=True)
-            warnings.append("Nasdaq 美股價格備援暫時無法取得；本次不顯示最新價格。")
-
-    if fetch_us_chart_price_fallback and ticker.market == "us":
-        cutoff = last_completed_daily_date("us", datetime.now(timezone.utc))
-        if price_fallback_as_of is not None:
-            cutoff = min(cutoff, price_fallback_as_of)
-        price_day = (
-            _valuation_price_date(valuation)
-            if valuation is not None and _has_usable_valuation(valuation.metrics)
-            else None
+    if ticker.market == "us" and (fetch_nasdaq_price_fallback or fetch_us_chart_price_fallback):
+        valuation, price_warnings = _refresh_us_price(
+            ticker, valuation, allow_nasdaq=fetch_nasdaq_price_fallback,
+            allow_yahoo_chart=fetch_us_chart_price_fallback,
+            report_date=price_fallback_as_of, known_at=news_as_of,
         )
-        if price_day is None or _completed_market_sessions_between(
-            price_day, cutoff + timedelta(days=1), market="us",
-        ) > 0:
-            try:
-                chart = fetch_yahoo_chart_price_valuation(ticker, as_of=cutoff)
-                chart_day = _valuation_price_date(chart)
-                if (
-                    _has_usable_valuation(chart.metrics)
-                    and chart_day <= cutoff
-                    and (price_day is None or chart_day > price_day)
-                ):
-                    # Replace only prices/technicals. Each existing company
-                    # field keeps its own observation date and source.
-                    if valuation is not None and ticker.has_fundamentals:
-                        dates = valuation.metrics.get("fundamentals_as_of_dates") or {}
-                        sources = valuation.metrics.get("fundamentals_sources") or {}
-                        values = {}
-                        observed_day = datetime.now(timezone.utc).date()
-                        field_cutoff = min(price_fallback_as_of or observed_day, observed_day)
-                        for key in _FUNDAMENTAL_METRIC_KEYS:
-                            value = valuation.metrics.get(key)
-                            if value is None:
-                                continue
-                            try:
-                                original_date = date.fromisoformat(str(dates.get(key, valuation.as_of_date)))
-                                original_source = sources.get(key, valuation.source)
-                            except (AttributeError, TypeError, ValueError):
-                                # Bad company-field provenance must not prevent
-                                # an independently verified price from updating.
-                                continue
-                            if not original_source or original_date > field_cutoff:
-                                continue
-                            values[key] = (value, original_date, original_source)
-                        chart, _ = _merge_dated_fundamental_values(
-                            chart, values, metric_periods=valuation.metrics.get("metric_periods"),
-                            reported_eps_periods=valuation.metrics.get("reported_eps_periods"),
-                            reported_eps_period=valuation.metrics.get("reported_eps_period"),
-                            period_warnings=valuation.metrics.get("period_warnings"),
-                            observed_at=valuation.retrieved_at,
-                            metric_retrieved_at=valuation.metrics.get("fundamentals_retrieved_at"),
-                        )
-                    valuation = chart
-                    warnings.append(
-                        "原來源未補齊收盤；已由獨立 Yahoo Chart 日線更新美股價格至 "
-                        f"{chart_day.isoformat()}。"
-                    )
-                else:
-                    warnings.append("Yahoo Chart 尚未提供較新完整美股日線；保留原價格日期。")
-            except Exception:
-                logger.warning("Yahoo chart US close fallback failed for %s", ticker.symbol, exc_info=True)
-                warnings.append("Yahoo Chart 美股日線備援暫時無法取得；保留有原始日期的有效資料。")
+        warnings.extend(price_warnings)
 
     if (
         fetch_coinbase_crypto_price_fallback

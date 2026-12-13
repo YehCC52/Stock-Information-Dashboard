@@ -13,6 +13,7 @@
     main{max-width:760px;padding:32px 20px;margin:auto}h1{font-size:clamp(24px,5vw,30px);line-height:1.4;margin:0 0 8px}h2{font-size:17px;margin:0 0 12px}
     p{margin:10px 0}a{color:var(--link);text-underline-offset:3px}a:focus-visible{outline:2px solid var(--link);outline-offset:4px}
     article{background:var(--surface);padding:22px;margin:20px 0;border:1px solid var(--line);border-radius:10px}.muted{color:var(--muted);font-size:13px}.review-text{white-space:pre-line}ul{padding-left:22px}li{margin:10px 0}nav{display:flex;gap:20px;flex-wrap:wrap}
+    details{margin:20px 0}summary{cursor:pointer;color:var(--link);font-weight:600}details h2{margin:16px 0 0}
     @media(max-width:480px){main{padding:22px 14px}article{padding:18px 16px}}
     @media print{:root{color-scheme:light;--bg:white;--surface:white;--text:black;--muted:#333;--line:#bbb;--link:black}main{max-width:none;padding:0}article{border:0;padding:0}nav{display:none}}
   </style>
@@ -27,6 +28,21 @@
       {% if brief.pending %}<p class="muted">報表已更新，閱讀解讀待更新。</p>{% endif %}
     {% endif %}
   </article>
+  <details aria-label="復盤明細與交易日誌">
+    <summary>復盤明細與交易日誌</summary>
+    {% for market in daily.markets if market.review_rows %}
+    <h2>{{ market.label }}復盤</h2>
+    <ul>{% for row in market.review_rows %}<li><a href="{{ daily.report_file }}{{ row.anchor }}">{{ row.headline }}</a> · {{ row.detail }}</li>{% endfor %}</ul>
+    {% endfor %}
+    <h2>交易日誌</h2>
+    {% if daily.markets|selectattr('executions')|list %}
+    <ul>
+      {% for market in daily.markets if market.executions %}{% for fill in market.executions %}
+      <li><time datetime="{{ fill.date }}">{{ fill.date }}</time> · {{ market.label }} · <strong>{{ fill.symbol }}</strong> · {{ '買進' if fill.side == 'buy' else '賣出' }} · 數量 {{ '%.12g'|format(fill.shares) }} · 成交價 {{ fill.currency }} {{ '%.12g'|format(fill.price) }}</li>
+      {% endfor %}{% endfor %}
+    </ul>
+    {% else %}<p>這期沒有已記錄的成交。</p>{% endif %}
+  </details>
   <nav aria-label="日記導覽"><a href="{{ daily.report_file }}">開啟完整 report</a><a href="{{ daily.report_date }}-daily.md">Markdown 日記</a></nav>
   <p class="muted">報表產生：{{ daily.generated_label }}</p>
   <p class="muted">版本 {{ daily.fingerprint[:12] }}{% if brief.review %} · 解讀時間：{{ daily.reviewed_at }}{% endif %}</p>

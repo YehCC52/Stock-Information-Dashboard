@@ -8,7 +8,9 @@ import re
 import tempfile
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
-from math import isfinite
+from decimal import Decimal
+from itertools import groupby
+from math import ceil, floor, isfinite, log10
 from pathlib import Path
 from statistics import median
 from zoneinfo import ZoneInfo
@@ -339,6 +341,7 @@ def render_html_report(
     env.filters["source_reliability_label"] = source_reliability_label
     env.filters["level_label"] = level_label
     env.filters["market_label"] = market_label
+    env.filters["market_bucket"] = _market_bucket
     env.filters["news_rationale"] = news_rationale
     env.filters["book_label_zh"] = _daily_summary_book_label
     env.filters["decision_text_zh"] = _daily_summary_reasons
@@ -361,7 +364,7 @@ def render_html_report(
     env.filters["stock_health"] = lambda item: stock_health_for_report(report, item, benchmarks)
     env.filters["right_side_score"] = lambda item: right_side_score(item, benchmarks)
     env.filters["execution_plan"] = lambda item: right_side_execution_plan(report, item)
-    env.filters["price_structure_chart"] = price_structure_chart
+    env.filters["price_guard"] = lambda item: execution_price_integrity(report, item)
     env.filters["card_state"] = lambda item: card_state(item, report.report_date)
     env.filters["topic_tags"] = topic_tags
     env.filters["metric_raw"] = metric_raw
@@ -413,7 +416,20 @@ def render_html_report(
     env.globals["plan_triggers_for"] = lambda symbol: plan_triggers_by_symbol.get(symbol, [])
     template = env.get_template("daily_report.html.j2")
     map_markets = sector_map_markets(report)
+    portfolio_risk = portfolio_risk_overview(report)
+    sma10_view = sma10_monitor_view(report)
+    sma10_priority = sma10_priority_view(report)
+    holding_reviews = holding_risk_reviews(report, portfolio_risk, sma10_view)
+    structure_charts = {
+        item.ticker.symbol: chart for item in report.ticker_reports
+        if (chart := price_structure_chart(item, reference_ok=execution_price_integrity(report, item)["passed"]))
+    }
     return template.render(
+        structure_charts=structure_charts,
+        chart_payload={
+            symbol: {"plot": chart["plot"], "history": chart["dated_prices"]}
+            for symbol, chart in structure_charts.items()
+        },
         report=report,
         action_deadlines=_action_deadlines(report),
         local_api_token=local_api_token,
@@ -429,18 +445,16 @@ def render_html_report(
         important_news=important_news(report),
         news_clusters=event_clusters(report),
         hero=morning_briefing_cards(report),
-        daily_summary=daily_summary(report),
         strategy_screener=strategy_screener(report),
         crypto_factor_labels=CARD_LABELS,
-        sma10_priority=sma10_priority_view(report),
-        sma10_view=sma10_monitor_view(report),
+        sma10_priority=sma10_priority,
+        sma10_view=sma10_view,
         right_side_validation=right_side_signal_validation(report),
         trade_journal=trade_journal_summary(report),
         morning_actions=morning_actions(report),
         todays_catalysts=todays_catalysts(report),
         post_earnings_items=post_earnings_items(report),
         macro_risk=macro_risk_meter(report.market_context),
-        todays_focus=todays_focus(report),
         capital_allocation=capital_allocation_queue(report),
         book_today=book_today_summary(report),
         book_impact=book_impact_ranking(report),
@@ -456,8 +470,9 @@ def render_html_report(
         overextended=overextended_tickers(report),
         data_quality=data_quality_overview(report),
         portfolio=portfolio_impact_summary(report),
-        portfolio_risk=portfolio_risk_overview(report),
-        dashboard_markets=dashboard_markets(report),
+        portfolio_risk=portfolio_risk,
+        holding_reviews=holding_reviews,
+        dashboard_markets=dashboard_markets(report, holding_reviews, sma10_view, sma10_priority),
         related_tickers=related_ticker_links(report),
         clusters=clusters_in_use(report),
         valuation_keys=[
@@ -562,6 +577,7 @@ def render_sma10_artifacts(directory: Path, report_date: date, monitor: dict[str
     exported = {**monitor, "report_date": stem}
     fields = ("symbol", "target_date", "as_of_date", "close", "sma10", "deviation_pct",
               "sma_direction", "consecutive_below_days", "streak_is_exact", "near_ma",
+              "consecutive_on_above_days", "above_streak_is_exact", "comparison_sma_gap_pct", "comparison_basis_review",
               "signal", "quality", "reason", "price_basis", "is_new_event", "event_on_target_date")
     stream = io.StringIO(newline="")
     writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
@@ -2547,9 +2563,14 @@ _ZH_REPLACEMENTS: dict[str, str] = {
 }
 
 
+_HIGH_VALUATION_PHRASE = re.compile(r"(?<![A-Za-z0-9_])high valuation(?: context)?(?![A-Za-z0-9_])", re.I)
+
+
 def zh_text(value: object) -> str:
     """Display-only Traditional Chinese wording for common dashboard phrases."""
     text = str(value or "")
+    text = _HIGH_VALUATION_PHRASE.sub("估值偏高", text)
+    text = re.sub(r"高[ \t\u3000]+估值", "高估值", text)
     text = re.sub(r"([+-]?\d+(?:\.\d+)?)% from 52W high", lambda match: f"距 52 週高點 {match.group(1)}%", text)
     text = re.sub(
         r"(\d+) trusted headline\(s\), (\d+) top-tier\.",
@@ -2563,7 +2584,10 @@ def zh_text(value: object) -> str:
     )
     text = re.sub(r"FY1 EPS revision ([+-]?\d+(?:\.\d+)?)% over 30D\.", lambda match: f"FY1 EPS 預估 30 日修正 {match.group(1)}%。", text)
     for src, dest in _ZH_REPLACEMENTS.items():
-        text = text.replace(src, dest)
+        if src.isascii() and src.isalnum():
+            text = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(src)}(?![A-Za-z0-9_])", dest, text)
+        else:
+            text = text.replace(src, dest)
     text = re.sub(r"\bin (\d+)d\b", lambda match: f"{match.group(1)} \u5929\u5f8c", text)
     text = re.sub(r"\b(\d+)d ago\b", lambda match: f"{match.group(1)} \u5929\u524d", text)
     text = re.sub(r"above (\d+) of 3 MAs", lambda match: f"\u7ad9\u4e0a 3 \u689d\u5747\u7dda\u4e2d\u7684 {match.group(1)} \u689d", text)
@@ -3485,17 +3509,28 @@ def stock_health_for_report(report: DailyReport, item: TickerReport, benchmarks:
     return health
 
 
+def _breakout_review(rsi: float | None) -> tuple[str, int, str]:
+    """Label a screener observation before applying any execution gates."""
+    if rsi is None or not 0 <= rsi <= 100:
+        return "RSI 待確認", 1, "先確認完整 RSI，再核對突破。"
+    if rsi > 75:
+        return "強勢過熱", 2, "觀察突破能否守住，暫停從此訊號規劃追價。"
+    if 55 <= rsi <= 72:
+        return "有效突破觀察", 0, ""
+    return "動能待確認", 1, "先核對量能與收盤守穩情況。"
+
+
 def strategy_screener(report: DailyReport, limit_per_market: int = 8) -> dict[str, object]:
     """Rank the watchlist with transparent rules and existing free data."""
     report = validated_report(report)
     definitions = [
         ("overall", "綜合排行", "依五維健診總分排序，缺少的維度會自動排除後重新加權。"),
-        ("breakout", "突破動能", "尋找突破近期關鍵價位，且量價與風險條件仍可控的標的。"),
+        ("breakout", "突破動能", "依 RSI 區分有效突破觀察、動能待確認與強勢過熱。"),
         ("pullback", "回檔續強", "尋找多頭結構中的健康回檔，不把急跌誤判為便宜。"),
         ("squeeze", "波動收縮", "尋找 ATR、布林帶寬度與量能同步收斂的蓄勢標的。"),
         ("fundamental", "基本面動能", "台股採單月營收年增與月增，美股採 EPS 修正、成長與財報驚喜。"),
-        ("unusual", "今日異動", "依本次產檔的單日漲跌、量比、跳空與 ATR 異常篩選，並非盤中即時訊號。"),
-        ("risk", "風險優先", "先找出趨勢轉弱、波動升高、事件逼近或缺少停損的標的。"),
+        ("unusual", "今日異動", "分數愈高代表單日波動或量能異動愈大，漲跌方向需看各檔依據。"),
+        ("risk", "風險優先", "分數愈高愈需檢視。依據包含趨勢轉弱、波動升高、事件逼近或缺少停損。"),
     ]
     benchmarks = report.market_context.benchmark_returns if report.market_context and report.market_context.benchmark_returns else {}
     candidates: dict[str, dict[str, list[dict[str, object]]]] = {
@@ -3572,6 +3607,12 @@ def strategy_screener(report: DailyReport, limit_per_market: int = 8) -> dict[st
                 "action": health["action"] if price_guard["passed"] else "資料未確認，暫停操作判斷",
                 "anchor": f"ticker-{item.ticker.symbol.lower()}",
             }
+            if key == "breakout":
+                rsi = _as_float(metrics.get("rsi_14"))
+                label, rank, action = _breakout_review(rsi)
+                row.update(breakout_status=label, review_rank=rank, rsi=rsi)
+                if action:
+                    row["action"] = action
             candidates[key].setdefault(market, []).append(row)
 
     strategies: list[dict[str, object]] = []
@@ -3581,7 +3622,7 @@ def strategy_screener(report: DailyReport, limit_per_market: int = 8) -> dict[st
         for market in market_order:
             market_rows = sorted(
                 candidates[key].get(market, []),
-                key=lambda row: (-int(row["score"]), str(row["ticker"])),
+                key=lambda row: (row.get("review_rank", 0), -int(row["score"]), str(row["ticker"])),
             )[:max(1, limit_per_market)]
             for rank, row in enumerate(market_rows, start=1):
                 row["rank"] = rank
@@ -5691,6 +5732,153 @@ def _estimated_stop(report, item, entry):
     return None, ""
 
 
+def holding_stop_status(report: DailyReport, item: TickerReport) -> dict[str, object]:
+    """Separate the configured stop from any estimate and require a valid mark."""
+    position = item.ticker.position
+    stop = _as_float(position.stop_loss)
+    configured = stop is not None and stop > 0
+    price_ready = bool(execution_price_integrity(report, item)["passed"])
+    mark = _metric_float(item, "last_close") if price_ready else None
+    basis = "設定停損" if configured else ""
+    if not configured:
+        stop, basis = _estimated_stop(report, item, position.avg_cost) if price_ready else (None, "")
+    distance = (mark - stop) / stop * 100 if mark is not None and stop else None
+    breached = bool(mark is not None and stop and mark <= stop)
+    if not price_ready:
+        state, label = "PRICE_UNAVAILABLE", "收盤待核對"
+    elif not configured:
+        state = "UNSET_FALLBACK"
+        label = "未設停損 · 已觸及或跌破估算位" if breached else "未設停損"
+    elif _within_formal_stop_alert(mark, stop):
+        state, label = "ACTIVE_ALERT", "已觸及或跌破停損" if breached else "距停損 ≤ 5%"
+    else:
+        state, label = "ACTIVE_SAFE", "高於設定停損 5% 以上"
+    return {"symbol": item.ticker.symbol, "state": state, "label": label,
+            "configured": configured, "price_ready": price_ready, "breached": breached,
+            "mark": mark, "stop": stop, "basis": basis, "distance_pct": distance,
+            "currency": item.ticker.currency}
+
+
+def _within_formal_stop_alert(mark: float, stop: float) -> bool:
+    return Decimal(str(mark)) <= Decimal(str(stop)) * Decimal("1.05")
+
+
+def _ma20_holding_streak(item: TickerReport) -> tuple[int | None, bool]:
+    metrics = item.valuation.metrics if item.valuation else {}
+    dates = metrics.get("chart_dates_60")
+    closes = metrics.get("chart_close_60")
+    averages = metrics.get("chart_sma20_60")
+    if not all(isinstance(series, list) for series in (dates, closes, averages)):
+        return None, False
+    if not dates or len(dates) != len(closes) or len(dates) != len(averages):
+        return None, False
+    count = 0
+    following = None
+    for raw_day, raw_close, raw_average in reversed(list(zip(dates, closes, averages))):
+        day = date.fromisoformat(str(raw_day)[:10])
+        close, average = _as_float(raw_close), _as_float(raw_average)
+        if not close or close <= 0 or not average or average <= 0 or not is_market_session(day, item.ticker.market) or (following and completed_market_sessions_between(
+            day, following, market=item.ticker.market,
+        )):
+            return count if count else None, False
+        if close < average:
+            return count, True
+        count += 1
+        following = day
+    return count, False
+
+
+def _holding_repair(item: TickerReport, stop: dict, monitor_row: dict | None) -> dict | None:
+    basis = _as_float(item.ticker.position.avg_cost)
+    mark = stop["mark"]
+    if not mark or not basis or basis <= 0 or not _technical_regime_ready(item):
+        return None
+    loss = 100 * (mark - basis) / basis
+    if loss > -20:
+        return None
+    days20, exact20 = _ma20_holding_streak(item)
+    ma10 = monitor_row if monitor_row and monitor_row["quality"] == "VERIFIED" else {}
+    levels = {}
+    for key, label in (("sma_20", "20MA"), ("sma_60", "60MA"), ("prior_20d_high", "前 20 日高點")):
+        value = _metric_float(item, key)
+        if value is not None and value > mark:
+            levels.setdefault(value, label)
+    resistance = [{"price": value, "basis": levels[value]} for value in sorted(levels)[:2]]
+    return {"loss_pct": loss, "days20": days20, "exact20": exact20,
+            "days10": ma10.get("consecutive_on_above_days"),
+            "exact10": ma10.get("above_streak_is_exact"),
+            "quality10": monitor_row.get("quality_label") if monitor_row else None,
+            "resistance": resistance}
+
+
+def holding_risk_reviews(report: DailyReport, portfolio_risk: dict, sma10: dict | None = None) -> dict:
+    """Rank holding decisions independently of the per-ticker health score."""
+    settings = report.settings.portfolio if report.settings else None
+    cap = settings.max_single_weight if settings and settings.max_single_weight is not None else DEFAULT_MAX_SINGLE_WEIGHT
+    groups = [
+        group for group in portfolio_risk["correlation_groups"]
+        if group["weight"] is not None and group["weight"] > group["limit"]
+    ]
+    monitor_rows = {row["symbol"]: row for row in (sma10 or {}).get("rows", [])}
+    result = {key: {"stops": [], "priority": [], "groups": [], "by_symbol": {}}
+              for key in ("us", "taiwan", "crypto", "other")}
+    for group in groups:
+        result[group["market"]]["groups"].append(group)
+
+    for item in report.ticker_reports:
+        position = item.ticker.position
+        if position.status != "holding":
+            continue
+        symbol = item.ticker.symbol
+        panel = result[_market_bucket(item.ticker.market)]
+        stop = holding_stop_status(report, item)
+        repair = _holding_repair(item, stop, monitor_rows.get(symbol))
+        panel["stops"].append(stop)
+        panel["by_symbol"][symbol] = {"stop": stop, "repair": repair}
+        reasons = []
+        weight = _as_float(position.portfolio_weight)
+        days = earnings_delta(item, report.report_date) if item.ticker.has_earnings else None
+        if weight is not None and weight > cap:
+            weight_label = f"{weight:.2f}".removesuffix("0")
+            reason = f"持股 {weight_label}%，超過單一部位 {cap:g}% 參考上限"
+            if days is not None and 0 <= days <= 7:
+                reason += f"，財報倒數 {days} 天"
+            reasons.append((90 if days is not None and 0 <= days <= 7 else 65, "single_weight", reason))
+        group = next((entry for entry in panel["groups"] if symbol in entry["symbols"]), None)
+        if group:
+            reasons.append((60, "correlation", f"高相關族群曝險 {group['weight']:.2f}%／上限 {group['limit']:g}%"))
+        if not stop["price_ready"]:
+            reasons.append((80, "unverified_close", "收盤待核對，暫停判斷停損距離"))
+        elif stop["state"] == "ACTIVE_ALERT":
+            reasons.append((100 if stop["breached"] else 85, "formal_alert", str(stop["label"])))
+        elif not stop["configured"]:
+            reason = "未設停損"
+            if stop["breached"]:
+                reason += f"，已觸及或跌破 {stop['currency']} {stop['stop']:,.2f}（{stop['basis']}）"
+            elif stop["stop"] is None:
+                reason += "，估算資料不足"
+            reasons.append((75 if stop["breached"] else 25, "estimated_breach" if stop["breached"] else "unset", reason))
+        if repair:
+            reasons.append((55, "repair", f"未實現損益 {repair['loss_pct']:.2f}%，追蹤結構修復"))
+        if reasons:
+            reasons.sort(reverse=True)
+            panel["priority"].append({
+                "symbol": symbol, "rank": reasons[0][0],
+                "reasons": [text for _, _, text in reasons], "flags": [flag for _, flag, _ in reasons],
+                "anchor": f"#ticker-{symbol.lower()}",
+            })
+
+    for panel in result.values():
+        panel["priority"].sort(key=lambda row: (-row["rank"], row["symbol"]))
+        stops = panel["stops"]
+        panel["unset"] = sum(not row["configured"] for row in stops)
+        panel["estimated_breaches"] = sum(not row["configured"] and row["breached"] for row in stops)
+        panel["formal_alerts"] = sum(row["state"] == "ACTIVE_ALERT" for row in stops)
+        panel["unavailable"] = sum(not row["price_ready"] or row["stop"] is None for row in stops)
+        panel["all_safe"] = bool(stops) and all(row["state"] == "ACTIVE_SAFE" for row in stops)
+    return result
+
+
 def portfolio_risk_overview(report: DailyReport, *, candidate: TickerReport | None = None) -> dict[str, object]:
     """Show open, reserved, and gap-stressed account risk without double counting."""
     items = {item.ticker.symbol: item for item in report.ticker_reports}
@@ -6085,120 +6273,151 @@ def _pearson_correlation(left: list[float], right: list[float]) -> float | None:
     return numerator / denominator
 
 
-def price_structure_chart(item: TickerReport, width: int = 640, height: int = 190) -> str:
-    """Render an offline 60-session close/SMA/volume structure chart."""
+def price_structure_chart(
+    item: TickerReport, *, reference_ok: bool = True,
+) -> dict[str, object] | None:
+    """Build a dated price/volume chart and its readable daily values."""
     if not item.valuation:
-        return ""
+        return None
     metrics = item.valuation.metrics
     dates = metrics.get("chart_dates_60")
-    closes_raw = metrics.get("chart_close_60")
-    volumes_raw = metrics.get("chart_volume_60")
-    sma20_raw = metrics.get("chart_sma20_60")
-    sma60_raw = metrics.get("chart_sma60_60")
-    if not all(isinstance(value, list) for value in (dates, closes_raw, volumes_raw, sma20_raw, sma60_raw)):
-        return ""
-    count = min(len(dates), len(closes_raw), len(volumes_raw), len(sma20_raw), len(sma60_raw))
-    if count < 2:
-        return ""
+    raw_closes = metrics.get("chart_close_60")
+    if not isinstance(dates, list) or not isinstance(raw_closes, list):
+        return None
+    count = min(len(dates), len(raw_closes))
+    try:
+        sessions = [date.fromisoformat(str(label)[:10]).isoformat() for label in dates[:count]]
+    except ValueError:
+        return None
+    if count < 2 or sessions != sorted(set(sessions)):
+        return None
 
-    closes = [_as_float(value) for value in closes_raw[:count]]
-    volumes = [_as_float(value) or 0.0 for value in volumes_raw[:count]]
-    sma20 = [_as_float(value) for value in sma20_raw[:count]]
-    sma60 = [_as_float(value) for value in sma60_raw[:count]]
-    adam = adam_reflection_scenario(item)
-    projection = [
-        value
-        for raw in (adam["projection"] if adam else [])
-        if (value := _as_float(raw)) is not None
-    ]
+    def positive(value):
+        number = _as_float(value)
+        return number if number is not None and number > 0 else None
+
+    def series(key):
+        values = metrics.get(key)
+        if not isinstance(values, list):
+            return [None] * count
+        return [positive(value) for value in values[:count]] + [None] * max(0, count - len(values))
+
+    closes = [positive(value) for value in raw_closes[:count]]
+    if closes[-1] is None or sum(value is not None for value in closes) < 2:
+        return None
+    sma20 = series("chart_sma20_60")
+    sma60 = series("chart_sma60_60")
+    volumes = series("chart_volume_60")
+    reference_ok = reference_ok and _technical_regime_ready(item)
+    adam = adam_reflection_scenario(item) if reference_ok else None
+    projection = adam["projection"] if adam else []
+    prices = [number for number in closes + sma20 + sma60 + projection if number is not None]
+    low, high = min(prices), max(prices)
+    show_levels = reference_ok and sessions[-1] == str(metrics.get("price_history_as_of_date"))[:10]
+    pivot = positive(metrics.get("breakout_pivot")) if show_levels else None
+    stop = positive(item.ticker.position.stop_loss)
+
+    # Reserve the price axis and keep distant reference levels from flattening the history.
+    width, height = 480, 216
+    left, right = 76, width - 7
+    price_top, price_bottom = 13, 160
+    volume_top, volume_bottom = 181, 212
+    target_step = max((high - low) / 4, high * 0.00001)
+    magnitude = 10.0 ** floor(log10(target_step))
+    step = next(factor * magnitude for factor in (1, 2, 2.5, 5, 10) if factor * magnitude >= target_step)
+    first_tick, last_tick = floor(low / step), ceil(high / step)
+    if first_tick == last_tick:
+        first_tick = max(0, first_tick - 1)
+        last_tick += 1
+    axis_low, axis_high = first_tick * step, last_tick * step
+    decimals = max(0, min(10, -floor(log10(magnitude)) + int(step / magnitude == 2.5)))
+
+    def show_price(value):
+        if value is None:
+            return "—"
+        precision = max(2, min(10, 2 - floor(log10(value)))) if value < 1 else 2
+        return f"{value:,.{precision}f}"
+
     total_count = count + len(projection)
-    price_values = [value for value in closes + sma20 + sma60 + projection if value is not None]
-    if len(price_values) < 2:
-        return ""
-    low = min(price_values)
-    high = max(price_values)
-    span = (high - low) or 1.0
-    left, right = 8.0, float(width - 8)
-    price_top, price_bottom = 8.0, float(height - 48)
-    volume_top, volume_bottom = float(height - 38), float(height - 16)
 
     def x_at(index: int) -> float:
-        return left + index / max(1, total_count - 1) * (right - left)
+        return left + index / (total_count - 1) * (right - left)
 
     def y_at(value: float) -> float:
-        return price_bottom - (value - low) / span * (price_bottom - price_top)
+        return price_bottom - (value - axis_low) / (axis_high - axis_low) * (price_bottom - price_top)
 
-    def polyline(values: list[float | None], css_class: str, start_index: int = 0) -> str:
-        points = [
-            f"{x_at(start_index + index):.1f},{y_at(value):.1f}"
-            for index, value in enumerate(values)
-            if value is not None
-        ]
-        if len(points) < 2:
-            return ""
-        return f'<polyline class="{css_class}" points="{" ".join(points)}"/>'
+    def series_paths(values, start_index=0):
+        segments = groupby(enumerate(values, start_index), key=lambda pair: pair[1] is not None)
+        lines = []
+        for valid, segment in segments:
+            if not valid:
+                continue
+            points = [f"{x_at(index):.2f},{y_at(value):.2f}" for index, value in segment]
+            if len(points) >= 2:
+                lines.append(" ".join(points))
+        return lines
 
-    historical_right = x_at(count - 1)
-    max_volume = max(volumes) or 1.0
-    bar_width = max(1.0, (right - left) / total_count * 0.62)
+    ticks = [(round(y_at(tick * step), 2), f"{tick * step:,.{decimals}f}")
+             for tick in range(first_tick, last_tick + 1)]
+
+    history_end = x_at(count - 1)
+    last_y = y_at(closes[-1])
+    levels = []
+    reference_values = []
+    for label, css_class, value, missing in (
+        ("結構突破位", "pivot", pivot, "資料不足" if show_levels else "待核對"),
+        ("設定停損", "stop", stop, "尚未設定"),
+    ):
+        on_scale = value is not None and axis_low <= value <= axis_high
+        if on_scale:
+            levels.append((css_class, round(y_at(value), 2)))
+        reference_values.append({
+            "label": label, "kind": css_class,
+            "value": show_price(value) if value is not None else missing,
+            "drawn": on_scale, "off_scale": value is not None and not on_scale,
+        })
+
+    max_volume = max((value for value in volumes if value is not None), default=1)
+    bar_width = (right - left) / total_count * 0.72
     bars = []
     for index, volume in enumerate(volumes):
+        if volume is None:
+            continue
         bar_height = volume / max_volume * (volume_bottom - volume_top)
-        bars.append(
-            f'<rect x="{x_at(index) - bar_width / 2:.1f}" y="{volume_bottom - bar_height:.1f}" '
-            f'width="{bar_width:.1f}" height="{bar_height:.1f}"/>'
-        )
+        bars.append((round(x_at(index) - bar_width / 2, 2), round(volume_bottom - bar_height, 2),
+                     round(bar_height, 2)))
 
-    levels = []
-    for css_class, raw_value in (
-        ("price-level-pivot", metrics.get("breakout_pivot")),
-        ("price-level-stop", item.ticker.position.stop_loss),
-    ):
-        value = _as_float(raw_value)
-        if value is not None and low <= value <= high:
-            levels.append(
-                f'<line class="{css_class}" x1="{left:.1f}" x2="{historical_right:.1f}" '
-                f'y1="{y_at(value):.1f}" y2="{y_at(value):.1f}"/>'
-            )
+    plot = {
+        "width": width, "height": height, "left": left, "right": right,
+        "price_top": price_top, "history_end": round(history_end, 2), "last_y": round(last_y, 2),
+        "volume_top": volume_top, "volume_bottom": volume_bottom, "bar_width": round(bar_width, 2),
+        "ticks": ticks, "levels": levels, "bars": bars,
+        "paths": {
+            "sma60": series_paths(sma60), "sma20": series_paths(sma20), "close": series_paths(closes),
+            "adam": series_paths([closes[-1], *projection], count - 1) if projection else [],
+        },
+    }
 
-    scenario_line = ""
-    scenario_label = ""
-    scenario_divider = ""
-    if projection and closes[-1] is not None:
-        scenario_line = polyline(
-            [closes[-1], *projection],
-            "price-line-adam",
-            count - 1,
-        )
-        scenario_divider = (
-            f'<line class="price-chart-scenario-divider" '
-            f'x1="{historical_right:.1f}" x2="{historical_right:.1f}" '
-            f'y1="{price_top:.1f}" y2="{volume_bottom:.1f}"/>'
-        )
-        scenario_label = (
-            f'<text class="price-chart-date price-chart-scenario-label" '
-            f'x="{right}" y="{height - 2}" text-anchor="end">\u53cd\u5c04\u60c5\u5883 +{len(projection)}D</text>'
-        )
+    def show_volume(value):
+        if value is None:
+            return "—"
+        return f"{value:,.2f}".rstrip("0").rstrip(".") if item.ticker.market == "crypto" else f"{value:,.0f}"
 
-    first_date = str(dates[0])[:10]
-    last_date = str(dates[count - 1])[:10]
-    return (
-        f'<svg class="price-structure-svg" viewBox="0 0 {width} {height}" '
-        f'role="img" aria-label="60 \u500b\u4ea4\u6613\u65e5\u50f9\u91cf\u7d50\u69cb\u8207\u4e9e\u7576\u53cd\u5c04\u60c5\u5883">'
-        f'<title>{item.ticker.symbol} 60 \u500b\u4ea4\u6613\u65e5\u50f9\u91cf\u7d50\u69cb</title>'
-        f'<line class="price-chart-divider" x1="{left}" x2="{right}" y1="{volume_top - 5}" y2="{volume_top - 5}"/>'
-        f'<g class="price-volume-bars">{"".join(bars)}</g>'
-        f'{"".join(levels)}'
-        f'{scenario_divider}'
-        f'{polyline(sma60, "price-line-sma60")}'
-        f'{polyline(sma20, "price-line-sma20")}'
-        f'{polyline(closes, "price-line-close")}'
-        f'{scenario_line}'
-        f'<text class="price-chart-date" x="{left}" y="{height - 2}">{first_date}</text>'
-        f'<text class="price-chart-date" x="{historical_right:.1f}" y="{height - 2}" text-anchor="end">{last_date}</text>'
-        f'{scenario_label}'
-        f'</svg>'
-    )
+    return {
+        "plot": plot, "currency": item.ticker.currency,
+        "volume_unit": item.ticker.display_symbol if item.ticker.market == "crypto" else "股",
+        "first": sessions[0], "last": sessions[-1], "count": count,
+        "date_inset_left": round(left / width * 100, 2),
+        "date_inset_right": round((width - history_end) / width * 100, 2),
+        "reference_values": reference_values, "projection_days": len(projection),
+        "has_sma20": any(value is not None for value in sma20),
+        "has_sma60": any(value is not None for value in sma60),
+        "dated_prices": list(reversed([
+            (day, show_price(close), show_price(ma20), show_price(ma60), show_volume(volume))
+            for day, close, ma20, ma60, volume in zip(sessions, closes, sma20, sma60, volumes)
+        ])),
+    }
+
 
 def _trade_price(value: float) -> str:
     return f"{value:.4f}" if abs(value) < 10 else f"{value:.2f}"
@@ -8179,7 +8398,7 @@ def sector_concentration(report: DailyReport) -> list[dict[str, object]]:
 
 
 def stop_distance_warnings(report: DailyReport) -> list[dict[str, object]]:
-    """Holdings whose last_close is within 5% of stop_loss, sorted by distance."""
+    """Explicit holding stops that require review, sorted by distance."""
     out: list[dict[str, object]] = []
     for tr in report.ticker_reports:
         pos = tr.ticker.position
@@ -8187,15 +8406,13 @@ def stop_distance_warnings(report: DailyReport) -> list[dict[str, object]]:
             continue
         if pos.stop_loss is None or pos.stop_loss <= 0:
             continue
-        last = _as_float(tr.valuation.metrics.get("last_close")) if tr.valuation else None
-        if last is None:
+        stop = holding_stop_status(report, tr)
+        if stop["state"] != "ACTIVE_ALERT":
             continue
-        distance_pct = (last - pos.stop_loss) / pos.stop_loss * 100.0
-        if distance_pct > 5.0:
-            continue
+        distance_pct = stop["distance_pct"]
         out.append({
             "symbol": tr.ticker.symbol,
-            "last": last,
+            "last": stop["mark"],
             "stop_loss": pos.stop_loss,
             "distance_pct": round(distance_pct, 2),
             "tone": "danger" if distance_pct <= 2.0 else "warn",
@@ -8314,7 +8531,9 @@ SECTOR_GROUP_LABELS_ZH: dict[str, str] = {
 
 SECTOR_GROUP_OVERRIDES_BY_MARKET: dict[str, dict[str, str]] = {
     "us": {
+        "AAOI": "Optical / photonics",
         "COHR": "Optical / photonics",
+        "LITE": "Optical / photonics",
         "AMD": "CPU",
         "INTC": "CPU",
         "ARM": "CPU",
@@ -9224,6 +9443,7 @@ def _daily_summary_reasons(reasons: object) -> str:
     else:
         parts = [str(reason) for reason in list(reasons)[:3]]
     text = "、".join(part for part in parts if part)
+    text = _HIGH_VALUATION_PHRASE.sub("估值偏高", text)
     replacements = {
         "earnings today": "今日財報",
         "earnings tomorrow": "明日財報",
@@ -9351,11 +9571,9 @@ def _stop_loss_alert(item: TickerReport) -> tuple[str, str, int] | None:
     if pos.status != "holding" or pos.stop_loss is None or pos.stop_loss <= 0:
         return None
     last = _as_float(item.valuation.metrics.get("last_close")) if item.valuation else None
-    if last is None:
+    if last is None or not _within_formal_stop_alert(last, pos.stop_loss):
         return None
     distance_pct = (last - pos.stop_loss) / pos.stop_loss * 100.0
-    if distance_pct > 5.0:
-        return None
     tone = "danger" if distance_pct <= 2.0 else "warn"
     rank = 4 if tone == "danger" else 3
     detail = f"Last ${last:.2f} is {format_pct(distance_pct)} from stop ${pos.stop_loss:.2f}."
@@ -9516,31 +9734,74 @@ def ticker_sparkline(report: DailyReport, symbol: str) -> str:
     return _sparkline_svg(series)
 
 
-def dashboard_markets(report: DailyReport) -> dict:
+def dashboard_markets(report: DailyReport, holding_reviews: dict, sma10: dict, priority_entries: list[dict]) -> dict:
+    """Combine reasons per symbol for the market's single action list."""
     result = {}
+    monitor = {row["symbol"]: row for row in sma10.get("rows", []) if row["quality"] == "VERIFIED"}
+    risk_labels = {
+        "single_weight": "部位比重", "correlation": "族群曝險", "unverified_close": "資料待核對",
+        "formal_alert": "正式停損", "estimated_breach": "估算參考位", "unset": "停損設定", "repair": "結構修復",
+    }
+    ma_ranks = {"REDUCE_CANDIDATE": 70, "RISK_CONTROL": 60, "HOLD_WATCH": 50}
     for market in ("us", "taiwan", "crypto"):
         items = [item for item in report.ticker_reports if _market_bucket(item.ticker.market) == market]
-        symbols = {item.ticker.symbol for item in items}
+        holdings = {item.ticker.symbol for item in items if item.ticker.position.status == "holding"}
         scoped = replace(report, ticker_reports=items)
         guards = [execution_price_integrity(report, item) for item in items]
         gaps = [item.ticker.symbol for item, guard in zip(items, guards) if not guard["passed"]]
-        reasons: dict[str, list[str]] = {}
+        older_prices = sorted({
+            str(guard["price_date"]) for guard in guards
+            if guard["price_date"] and guard["expected_date"] and guard["price_date"] < guard["expected_date"]
+        })
+        reasons: dict[str, dict[tuple[str, str], None]] = {}
         ranks: dict[str, int] = {}
+
+        def add(symbol: str, label: str, detail: str, rank: int) -> None:
+            reasons.setdefault(symbol, {})[(label, detail)] = None
+            ranks[symbol] = max(ranks.get(symbol, 0), rank)
+
+        for row in holding_reviews[market]["priority"]:
+            for flag, reason in zip(row["flags"], row["reasons"]):
+                if flag == "single_weight":
+                    reason = reason.partition("，財報倒數")[0]
+                add(row["symbol"], risk_labels[flag], reason, row["rank"])
+        if market == "us":
+            for symbol in holdings & monitor.keys():
+                row = monitor[symbol]
+                if row["signal"] in ma_ranks:
+                    add(symbol, "10MA 減碼參考", row["reason"], ma_ranks[row["signal"]])
+
         for action in morning_actions(scoped, limit=None):
             symbol = action["ticker"]
-            if symbol in symbols:
-                reasons.setdefault(symbol, []).append(action["display_headline"].removeprefix(symbol + " "))
-                ranks[symbol] = max(ranks.get(symbol, 0), int(action["rank"]))
+            if action["label"] in {"Earnings", "Stop nearby"}:
+                continue
+            add(symbol, action["display_label"], action["display_headline"].removeprefix(symbol + " "),
+                35 + 5 * action["rank"])
         for alert in rule_alerts(scoped):
             symbol = alert["symbol"]
             labels = alert["title"].partition(": ")[2].split(" + ")
-            reasons.setdefault(symbol, []).extend(zh_text(label) for label in labels)
-            ranks[symbol] = max(ranks.get(symbol, 0), int(alert["rank"]))
-        actions = [{"symbol": sym, "reason": " · ".join(dict.fromkeys(reasons[sym]))}
-                   for sym in sorted(reasons, key=lambda sym: -ranks[sym])]
+            for label in labels:
+                if label != "stop-loss alert" and not label.startswith("earnings "):
+                    add(symbol, "警示", zh_text(label), 35 + 5 * alert["rank"])
+        for item in items:
+            days = earnings_delta(item, report.report_date) if item.ticker.has_earnings else None
+            if days is not None and 0 <= days <= 7:
+                event = earnings_display(item, report.report_date, report.generated_at)
+                add(item.ticker.symbol, "財報", f"倒數 {days} 天 · {event['label']} · {event['detail']}", 65 if days <= 1 else 45)
+        if market == "us":
+            for entry in priority_entries:
+                if entry["symbol"] in reasons:
+                    add(entry["symbol"], "右側加碼檢查", entry["status"], 0)
+
+        actions = {"holding": [], "watch": []}
+        for symbol in sorted(reasons, key=lambda sym: (-ranks[sym], sym)):
+            actions["holding" if symbol in holdings else "watch"].append({
+                "symbol": symbol, "reasons": list(reasons[symbol]),
+            })
         result[market] = {"total": len(items), "valid": len(items) - len(gaps), "gaps": gaps,
                           "portfolio": portfolio_impact_summary(scoped),
                           "dates": sorted({str(g["expected_date"]) for g in guards if g["expected_date"]}),
+                          "older_prices": older_prices,
                           "holdings": [item.ticker.display_symbol for item in items if item.ticker.position.status == "holding"],
                           "actions": actions}
     return result

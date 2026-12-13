@@ -24,6 +24,7 @@ from .sma10_provider import Sma10SourceError, fetch_alpha_vantage, fetch_nasdaq,
 logger = logging.getLogger(__name__)
 RULE_VERSION = "sma10-reduction-v1"
 HISTORY_VERIFICATION_SESSIONS = 60
+SMA10_BASIS_REVIEW_PCT = Decimal("0.5")
 _CACHE_HOURS = 4
 _DATA_ERRORS = frozenset({
     "IDENTITY_UNVERIFIED", "CORPORATE_ACTION_UNRESOLVED", "INVALID_DATE",
@@ -181,11 +182,13 @@ def calculate_reference(bars: list[dict[str, Any]], *, near_pct: float = 2.0) ->
     previous = states[-2][2] if len(states) > 1 else None
     deviation = (close / average - Decimal(1)) * Decimal(100)
     direction = ("UP" if average > previous else "DOWN" if average < previous else "FLAT") if previous is not None else None
-    count = 0
+    below = close < average
+    streak = 0
     for _day, value, mean in reversed(states):
-        if value >= mean:
+        if (value < mean) != below:
             break
-        count += 1
+        streak += 1
+    count = streak if below else 0
     exact = count == 0 or count < len(states)
     if len(states) < 3:
         signal, reason = "SIGNAL_UNAVAILABLE", "不足以確認連續狀態起點"
@@ -204,6 +207,8 @@ def calculate_reference(bars: list[dict[str, Any]], *, near_pct: float = 2.0) ->
         "previous_sma10": float(previous) if previous is not None else None,
         "deviation_pct": float(deviation), "sma_direction": direction,
         "consecutive_below_days": count, "streak_is_exact": exact,
+        "consecutive_on_above_days": 0 if below else streak,
+        "above_streak_is_exact": below or streak < len(states),
         "first_below_date": states[-count][0] if count and exact else None,
         "near_ma": abs(deviation) <= Decimal(str(near_pct)),
         "next_flat_close": float(closes[-10]), "signal": signal, "reason": reason,
@@ -213,7 +218,8 @@ def calculate_reference(bars: list[dict[str, Any]], *, near_pct: float = 2.0) ->
 def suspend_reference(row: dict[str, Any]) -> None:
     row.update(signal="SIGNAL_UNAVAILABLE", near_ma=False, is_new_event=False, event_on_target_date=False)
     for key in ("sma10", "previous_sma10", "deviation_pct", "sma_direction", "next_flat_close",
-                "consecutive_below_days", "streak_is_exact", "first_below_date"):
+                "consecutive_below_days", "streak_is_exact", "first_below_date",
+                "consecutive_on_above_days", "above_streak_is_exact"):
         row.pop(key, None)
 
 
@@ -304,14 +310,37 @@ def assess_sources(symbol: str, target: date, sources: dict[str, dict[str, Any]]
         {**bar, "close": _confirmed_close(bar["close"], alternative["close"], yahoo=primary.get("source") == "yahoo")}
         for bar, alternative in zip(bars, corroborating)
     ]
+    main_average, other_average = (
+        sum(Decimal(str(bar["close"])) for bar in series[-10:]) / 10
+        for series in (normalized, corroborating)
+    )
+    # A large gap identifies series to investigate. Only verified corporate
+    # actions establish whether one price series needs adjustment.
+    gap_pct = abs(main_average - other_average) / max(main_average, other_average) * 100
+    review_basis = gap_pct > SMA10_BASIS_REVIEW_PCT
+    base.update(
+        comparison_sma_gap_pct=round(float(gap_pct), 6),
+        comparison_basis_review=review_basis,
+        comparison_sma10=[
+            {"source": str(payload.get("source")), "basis": payload.get("basis", "UNKNOWN"),
+             "average": float(average)}
+            for payload, average in ((primary, main_average), (second, other_average))
+        ],
+    )
     tolerance = Decimal(str(settings.tolerance_usd))
-    if any(abs(Decimal(str(bar["close"])) - Decimal(str(alternative["close"]))) > tolerance
+    if review_basis or any(abs(Decimal(str(bar["close"])) - Decimal(str(alternative["close"]))) > tolerance
            for bar, alternative in zip(normalized, corroborating)):
-        return {**base, "quality": "SOURCE_CONFLICT", "reason": "同日收盤價來源衝突，暫停減碼參考"}
+        reason = (
+            f"雙來源 10MA 相差 {gap_pct:.2f}%，價格口徑待核對，暫停減碼參考"
+            if review_basis else "同日收盤價來源衝突，暫停減碼參考"
+        )
+        return {**base, "quality": "SOURCE_CONFLICT", "reason": reason}
     reference = calculate_reference(normalized[-signal_window:], near_pct=settings.near_pct)
     alternative = calculate_reference(corroborating[-signal_window:], near_pct=settings.near_pct)
     if any(reference[key] != alternative[key] for key in ("signal", "consecutive_below_days", "streak_is_exact")):
         return {**base, "quality": "SOURCE_CONFLICT", "reason": "兩個來源對跌破 10MA 的判定不同，暫停減碼參考"}
+    if any(reference[key] != alternative[key] for key in ("consecutive_on_above_days", "above_streak_is_exact")):
+        reference.update(consecutive_on_above_days=None, above_streak_is_exact=None)
     return {**base, **reference, "quality": "VERIFIED", "comparison_sessions": len(bars),
             "price_basis": primary.get("basis", "UNKNOWN"), "rule_version": RULE_VERSION}
 
@@ -403,7 +432,8 @@ def _stability(conn: sqlite3.Connection, target: date, settings: Sma10Settings,
 def _same_reference(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> bool:
     keys = ("symbol", "as_of_date", "close", "sma10", "previous_sma10", "deviation_pct",
             "sma_direction", "consecutive_below_days", "streak_is_exact", "first_below_date",
-            "near_ma", "signal", "quality", "price_basis", "comparison_sessions")
+            "near_ma", "signal", "quality", "price_basis", "comparison_sessions",
+            "consecutive_on_above_days", "above_streak_is_exact", "comparison_sma_gap_pct")
     def signature(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
         return sorted(tuple(row.get(key) for key in keys) + (tuple(sorted(
             (source.get("source"), source.get("as_of_date"), source.get("basis"))

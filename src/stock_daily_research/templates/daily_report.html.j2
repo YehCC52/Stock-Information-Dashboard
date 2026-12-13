@@ -326,22 +326,17 @@
 
     .toc {
       display: flex;
-      flex-wrap: nowrap;
-      gap: 14px;
+      flex-wrap: wrap;
+      gap: 4px 14px;
       padding: 8px 0;
       margin: 0 0 18px;
       background: color-mix(in srgb, var(--bg) 82%, transparent);
       border-bottom: 1px solid var(--border-soft);
-      overflow-x: auto;
-      overflow-y: hidden;
       position: sticky;
       top: 0;
       z-index: 5;
       backdrop-filter: blur(8px);
-      scrollbar-width: thin;
     }
-    .toc::-webkit-scrollbar { height: 6px; }
-    .toc::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
     .toc a {
       padding: 2px 0;
       color: var(--muted);
@@ -351,13 +346,6 @@
       letter-spacing: 0;
     }
     .toc a:hover { color: var(--text); text-decoration: none; }
-    .toc .toc-pill {
-      padding: 1px 8px;
-      border-radius: 999px;
-      background: var(--danger-bg);
-      color: var(--danger);
-      font-weight: 700;
-    }
 
     /* Command center: hero left, summary + top alerts right */
     .command-center {
@@ -533,6 +521,11 @@
       text-align: center;
       white-space: nowrap;
     }
+    .strategy-rating { display: grid; justify-items: center; gap: 2px; line-height: 1.15; }
+    .strategy-score-caption, .strategy-health { font-size: 11px; white-space: nowrap; }
+    .strategy-score-caption { color: var(--muted); }
+    .strategy-score-neutral { color: var(--text); }
+    .strategy-health { font-weight: 650; }
     .score-trend {
       display: inline-flex;
       gap: 2px;
@@ -694,85 +687,7 @@
     .signal-validation-stat { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
     .signal-validation table { margin: 0; }
     .signal-validation td, .signal-validation th { white-space: nowrap; }
-    .daily-summary.danger {
-      border-color: color-mix(in srgb, var(--danger) 36%, var(--border));
-      background: color-mix(in srgb, var(--surface) 84%, var(--danger-bg));
-    }
-    .daily-summary.danger::before { background: var(--danger); }
-    .daily-summary.warn {
-      border-color: color-mix(in srgb, var(--warning) 36%, var(--border));
-      background: color-mix(in srgb, var(--surface) 84%, var(--warning-bg));
-    }
-    .daily-summary.warn::before { background: var(--warning); }
-    .daily-summary-head {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 10px;
-    }
-    .daily-summary-head h2 { margin: 0; }
-    .daily-summary-detail {
-      color: var(--muted);
-      font-size: 12px;
-      text-align: right;
-    }
-    .daily-summary-body {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) minmax(260px, 0.34fr);
-      gap: 12px;
-      align-items: start;
-    }
-    .daily-summary-list {
-      list-style: none;
-      margin: 0;
-      padding: 0;
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-      gap: 8px;
-    }
-    .daily-summary-item a {
-      display: grid;
-      grid-template-columns: minmax(64px, max-content) minmax(0, 1fr);
-      gap: 6px 10px;
-      align-items: baseline;
-      padding: 8px 10px;
-      border: 1px solid var(--border-soft);
-      border-left: 3px solid var(--info);
-      border-radius: 6px;
-      background: var(--surface);
-      color: var(--text);
-      min-height: 52px;
-    }
-    .daily-summary-item a:hover {
-      border-color: var(--border);
-      text-decoration: none;
-    }
-    .daily-summary-item.danger a { border-left-color: var(--danger); }
-    .daily-summary-item.warn a,
-    .daily-summary-item.warning a { border-left-color: var(--warning); }
-    .daily-summary-item.good a { border-left-color: var(--good); }
-    .daily-summary-label {
-      color: var(--muted);
-      font-size: 11px;
-      font-weight: 800;
-      white-space: nowrap;
-    }
-    .daily-summary-title {
-      font-size: 14px;
-      font-weight: 800;
-      line-height: 1.3;
-      min-width: 0;
-      overflow-wrap: anywhere;
-    }
-    .daily-summary-text {
-      grid-column: 2;
-      color: var(--muted);
-      font-size: 12px;
-      line-height: 1.35;
-      min-width: 0;
-      overflow-wrap: anywhere;
-    }
+    .daily-summary-body { margin-top: 12px; }
     .brief-metrics {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2396,10 +2311,7 @@
     }
 
     /* My Book Today — portfolio impact summary */
-    .my-book-section {
-      border: 1px solid color-mix(in srgb, var(--info) 40%, var(--border));
-      background: color-mix(in srgb, var(--info-bg) 20%, var(--surface));
-    }
+    .my-book-section { margin-top: 12px; }
     .my-book-section h2 { color: var(--info); }
     .my-book-grid {
       display: grid;
@@ -3278,9 +3190,6 @@
       }
       .health-dimension-strip, .strategy-reason { grid-column: 2 / -1; }
       .health-dimension-row { grid-template-columns: 68px 32px minmax(70px, 0.5fr) minmax(110px, 1fr); }
-      .daily-summary-head { flex-direction: column; align-items: flex-start; gap: 4px; }
-      .daily-summary-detail { text-align: left; }
-      .daily-summary-body { grid-template-columns: 1fr; }
       .news-item { grid-template-columns: 1fr; }
       .news-item .meta { white-space: normal; }
     }
@@ -3295,9 +3204,6 @@
       .health-dimension-evidence { grid-column: 1 / -1; }
       .health-diagnostic > summary { grid-template-columns: minmax(72px, 1fr) auto auto; }
       .health-diagnostic-coverage { display: none; }
-      .daily-summary-list { grid-template-columns: 1fr; }
-      .daily-summary-item a { grid-template-columns: 1fr; }
-      .daily-summary-text { grid-column: 1; }
       .metrics { grid-template-columns: 1fr; }
       .ticker-actions { max-width: 100%; }
     }
@@ -3736,7 +3642,31 @@
 
     .price-structure { margin-top: 10px; }
     .price-structure summary { color: var(--link); cursor: pointer; font-size: 12px; }
-    .price-structure-svg { display: block; width: 100%; height: auto; min-height: 130px; margin-top: 8px; }
+    .price-freshness-warning { margin: 6px 0; color: var(--warning); font-size: 12px; line-height: 1.5; }
+    .price-chart-expiry { display: none; }
+    .price-structure-svg { display: block; width: 100%; height: auto; margin-top: 8px; }
+    .repair-evidence { margin-top: 8px; font-size: 12px; }
+    .repair-evidence ul { padding-left: 18px; margin: 4px 0; }
+    .price-chart-caption { margin: 8px 0 5px; font-size: 12px; color: var(--muted); }
+    .price-chart-values {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(102px, 1fr));
+      gap: 6px; margin: 0; font-variant-numeric: tabular-nums;
+    }
+    .price-chart-values div { padding: 5px 7px; border-top: 1px solid var(--border); min-width: 0; }
+    .price-chart-values dt { color: var(--muted); font-size: 11px; }
+    .price-chart-values dd { margin: 0; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
+    .price-chart-values small { color: var(--muted); font-weight: 400; }
+    .price-chart-values .sma20 dd { color: var(--info); }
+    .price-chart-values .sma60 dd { color: var(--warning); }
+    .price-chart-dates { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; }
+    .price-chart-history { margin: 8px 0; }
+    .price-chart-table-wrap { overflow: auto; max-height: 290px; }
+    .price-chart-table { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
+    .price-chart-table th, .price-chart-table td {
+      white-space: nowrap; padding: 5px; text-align: right; border-bottom: 1px solid var(--border);
+    }
+    .price-chart-table thead th { position: sticky; top: 0; background: var(--surface); }
+    .price-chart-table th:first-child { text-align: left; }
     .price-line-close, .price-line-sma20, .price-line-sma60 {
       fill: none;
       stroke-linecap: round;
@@ -3758,13 +3688,13 @@
       stroke-width: 1;
       stroke-dasharray: 2 4;
     }
-    .price-chart-scenario-label { fill: var(--warning); }
 
-    .price-volume-bars { fill: var(--border); opacity: 0.72; }
-    .price-chart-divider { stroke: var(--border); stroke-width: 1; }
+    .price-volume-bars { fill: var(--muted); opacity: 0.55; }
+    .price-chart-gridline { stroke: var(--border); stroke-width: 1; }
+    .price-last-dot { fill: var(--text); stroke: var(--surface); stroke-width: 1; }
     .price-level-pivot { stroke: var(--good); stroke-width: 1; stroke-dasharray: 5 4; }
     .price-level-stop { stroke: var(--danger); stroke-width: 1; stroke-dasharray: 4 4; }
-    .price-chart-date { fill: var(--muted); font-size: 10px; }
+    .price-chart-tick { fill: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
     .price-chart-legend { display: flex; gap: 12px; margin-top: 5px; color: var(--muted); font-size: 11px; flex-wrap: wrap; }
     .price-chart-legend span::before { content: ""; display: inline-block; width: 12px; height: 2px; margin-right: 5px; vertical-align: middle; background: var(--text); }
     .price-chart-legend .sma20::before { background: var(--info); }
@@ -3816,10 +3746,15 @@
     }
     :root[data-expired-actions] :is(
       #morning-actions, #daily-summary, #daily-summary-evidence, #portfolio-heat, #hero, #strategy-screener, #capital-allocation,
-      #todays-focus, #book-today, #book-impact, #rule-alerts, .execution-plan,
+      #book-today, #book-impact, #rule-alerts, .execution-plan,
       .market-reading, .plan-trigger-chip, .health-diagnostic-action, .insight-row.action,
-      .insight-row.score, .insight-row.technical, .right-side-check
+      .insight-row.score, .insight-row.technical, .right-side-check,
+      [data-holding-repair], [data-stop-summary], .my-book-card.stops,
+      .price-level-pivot, .price-chart-legend .pivot, .price-chart-values .pivot,
+      .price-line-adam, .price-chart-scenario-divider, .price-chart-legend .adam
     ) { display: none !important; }
+    [data-stop-summary] span + span::before { content: " · "; }
+    :root[data-expired-actions] .price-chart-expiry { display: block; }
     #report-expiry-note { color: var(--warning); margin-top: 4px; }
     @media print {
       :root { color-scheme: light; }
@@ -3833,7 +3768,16 @@
     }
     [data-funnel-market][hidden] { display:none !important; }
     .daily-evidence > summary { cursor:pointer; font-weight:650; }
-    .action-queue { padding-left:1.3rem; line-height:1.7; }
+    .action-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .action-heading { margin-bottom: 8px; }
+    .action-queue { list-style: none; margin: 0; padding: 0; line-height: 1.5; }
+    .action-queue > li {
+      display: grid; grid-template-columns: minmax(64px, auto) minmax(0, 1fr); gap: 8px;
+      padding: 7px 0; border-bottom: 1px solid var(--border-soft); overflow-wrap: anywhere;
+    }
+    .action-reasons { display: grid; gap: 3px; }
+    .action-reason-label { font-weight: 650; }
+    @media (max-width: 760px) { .action-columns { grid-template-columns: minmax(0, 1fr); } }
     #portfolio-overview > section { margin:12px 0 0; }
     .tw-market-cell small { overflow-wrap:anywhere; }
   </style>
@@ -3880,9 +3824,9 @@
         <span id="market-workspace-subtitle" class="market-workspace-subtitle">&#x6458;&#x8981;&#x3001;&#x65B0;&#x805E;&#x3001;&#x4F30;&#x503C;&#x8207;&#x500B;&#x80A1;&#x5C07;&#x540C;&#x6B65;&#x5207;&#x63DB;</span>
       </div>
       <div class="market-tabs" role="tablist" aria-label="&#x5E02;&#x5834;&#x5207;&#x63DB;">
-        <button type="button" class="market-tab" role="tab" data-market-tab="us">&#x7F8E;&#x80A1;<span class="market-tab-count">{{ summary.market_counts.get("us", 0) }}</span></button>
-        <button type="button" class="market-tab" role="tab" data-market-tab="taiwan">&#x53F0;&#x80A1;<span class="market-tab-count">{{ summary.market_counts.get("twse", 0) + summary.market_counts.get("tpex", 0) }}</span></button>
-        <button type="button" class="market-tab" role="tab" data-market-tab="crypto">&#x52A0;&#x5BC6;&#x8CA8;&#x5E63;<span class="market-tab-count">{{ summary.market_counts.get("crypto", 0) }}</span></button>
+        <button type="button" class="market-tab is-active" role="tab" id="market-tab-us" aria-selected="true" aria-controls="market-health-us" data-market-tab="us">美股<span class="market-tab-count">{{ summary.market_counts.get("us", 0) }}</span></button>
+        <button type="button" class="market-tab" role="tab" id="market-tab-taiwan" aria-selected="false" aria-controls="market-health-taiwan" tabindex="-1" data-market-tab="taiwan">台股<span class="market-tab-count">{{ summary.market_counts.get("twse", 0) + summary.market_counts.get("tpex", 0) }}</span></button>
+        <button type="button" class="market-tab" role="tab" id="market-tab-crypto" aria-selected="false" aria-controls="market-health-crypto" tabindex="-1" data-market-tab="crypto">加密貨幣<span class="market-tab-count">{{ summary.market_counts.get("crypto", 0) }}</span></button>
       </div>
       <div class="market-workspace-stats" aria-live="polite">
         <div class="market-workspace-stat"><strong id="market-stat-tickers">0</strong><span>&#x8FFD;&#x8E64;&#x6A19;&#x7684;</span></div>
@@ -3896,27 +3840,57 @@
 
     <section id="data-health-gate" class="section">
       <h2>資料健康</h2>
-      {% for market, panel in dashboard_markets.items() %}<div data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
-        <strong>{% if not panel.total %}尚無追蹤標的{% elif panel.gaps %}部分行情待確認{% else %}產報時收盤行情已確認{% endif %}</strong>
-        · 完整收盤 {{ panel.valid }}/{{ panel.total }}{% if panel.dates %} · 交易日 {{ panel.dates|join('、') }}{% endif %}
+      {% for market, panel in dashboard_markets.items() %}<div id="market-health-{{ market }}" data-funnel-market="{{ market }}" role="tabpanel" aria-labelledby="market-tab-{{ market }}" tabindex="0"{% if market != 'us' %} hidden{% endif %}>
+        <strong>{% if not panel.total %}尚無追蹤標的{% elif not panel.valid %}收盤行情尚未核實{% elif panel.gaps %}部分收盤行情待確認{% else %}產報時收盤行情已確認{% endif %}</strong>
+        · 完整收盤 {{ panel.valid }}/{{ panel.total }}{% if panel.dates %} · 應有交易日 {{ panel.dates|join('、') }}{% endif %}
+        {% if panel.older_prices %}<p class="price-freshness-warning" data-market-price-lag>仍有行情停在 {{ panel.older_prices|join('、') }}。請等排程補齊後重新開啟本日報表，再查看操作價位。</p>{% endif %}
         {% if panel.gaps %}<p>暫停操作價位與部位估算：{{ panel.gaps|join('、') }}</p>{% endif %}
         {% if market == 'us' and sma10_view %}<p>10MA 雙來源核對 {{ sma10_view.verified_count }}/{{ sma10_view.requested_count }} · {{ sma10_view.status_label }}{% if sma10_view.single_source_count %} · 僅有單源報價 {{ sma10_view.single_source_count }} 檔{% endif %}</p>{% endif %}
       </div>{% endfor %}
       {% if report.warnings %}<details id="global-warnings"><summary>資料來源與管線紀錄（{{ report.warnings|length }}）</summary><ul>{% for warning in report.warnings %}<li>{{ warning|zh_text }}</li>{% endfor %}</ul></details>{% endif %}
     </section>
     <section id="daily-summary" class="section" aria-label="今日行動清單"><div id="morning-actions">
-      <h2>今日行動清單</h2>
-      {% for market, panel in dashboard_markets.items() %}<div data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
-        {% if panel.actions %}<ul class="action-queue">{% for action in panel.actions[:4] %}
-        <li><a href="#{{ action.symbol|ticker_anchor }}">{{ action.symbol }}</a> · {{ action.reason }}</li>{% endfor %}</ul>
-        {% if panel.actions|length > 4 %}<details><summary>其餘 {{ panel.actions|length - 4 }} 檔</summary><ul class="action-queue">{% for action in panel.actions[4:] %}
-        <li><a href="#{{ action.symbol|ticker_anchor }}">{{ action.symbol }}</a> · {{ action.reason }}</li>{% endfor %}</ul></details>{% endif %}
-        {% else %}<p>目前沒有待處理行動。</p>{% endif %}
+      <h2 id="todays-focus">今日行動清單</h2>
+      {% macro action_rows(rows) %}
+        <ul class="action-queue">{% for row in rows %}
+          <li data-action-symbol="{{ row.symbol }}">
+            <a href="#{{ row.symbol|ticker_anchor }}">{{ row.symbol }}</a>
+            <div class="action-reasons">{% for label, reason in row.reasons %}
+              <span data-action-reason="{{ label }}"><span class="action-reason-label">{{ label }}</span> · {{ reason }}</span>
+            {% endfor %}</div>
+          </li>
+        {% endfor %}</ul>
+      {% endmacro %}
+      {% for market, panel in dashboard_markets.items() %}
+      <div id="market-actions-{{ market }}" data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
+        <div class="action-columns">
+        {% for key, title in (('holding', '持倉風控'), ('watch', '觀察股訊號')) %}
+          {% set rows = panel.actions[key] %}
+          <div data-action-list="{{ key }}">
+            <h3 class="action-heading">{{ title }}</h3>
+            {% if rows %}
+            {{ action_rows(rows[:4]) }}
+            {% if rows|length > 4 %}<details><summary>其餘 {{ rows|length - 4 }} 檔</summary>{{ action_rows(rows[4:]) }}</details>{% endif %}
+            {% else %}<p class="muted">目前沒有待檢視事項。</p>{% endif %}
+          </div>
+        {% endfor %}
+        </div>
       </div>{% endfor %}</div>
     </section>
     <section id="portfolio-overview" class="section"><h2>組合曝險與持股總覽</h2>
       {% for market, panel in dashboard_markets.items() %}<div data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
-      {% if panel.holdings %}持有 {{ panel.holdings|length }} 檔 · {{ panel.holdings|join('、') }}{% else %}此市場目前沒有登記持倉。{% endif %}</div>{% endfor %}
+      {% set review = holding_reviews[market] %}
+      {% if panel.holdings %}
+        持有 {{ panel.holdings|length }} 檔 · {{ panel.holdings|join('、') }}
+        {% if review.unset or review.formal_alerts or review.unavailable %}
+        <p class="price-freshness-warning" data-stop-summary>
+          {% if review.unset %}<span>{{ review.unset }} 檔未設正式停損</span>{% endif %}
+          {% if review.estimated_breaches %}<span>{{ review.estimated_breaches }} 檔未設停損且已觸及或跌破估算參考位</span>{% endif %}
+          {% if review.formal_alerts %}<span>{{ review.formal_alerts }} 檔接近或跌破設定停損</span>{% endif %}
+          {% if review.unavailable %}<span>{{ review.unavailable }} 檔估算或收盤資料不足</span>{% endif %}
+        </p>
+        {% elif review.all_safe %}<p data-stop-summary>各持股已設定正式停損，收盤均高於停損 5% 以上。</p>{% endif %}
+      {% else %}此市場目前沒有登記持倉。{% endif %}</div>{% endfor %}
     {% if portfolio_risk and (portfolio_risk.currencies or portfolio_risk.missing_stops or portfolio_risk.liquidity_alerts) %}
     {% set heat = portfolio_risk.consolidated %}
     <section id="portfolio-heat" class="section section-primary" aria-label="Portfolio heat">
@@ -3988,10 +3962,10 @@
     </section>
     {% endif %}
 
-    <details id="my-book" class="section daily-evidence"><summary>持股損益與明細</summary>
+    <details id="my-book" class="daily-evidence"><summary>持股損益與明細</summary>
     {% for market, panel in dashboard_markets.items() %}
     {% set portfolio = panel.portfolio %}
-    <section class="section my-book-section" data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
+    <section class="my-book-section" data-funnel-market="{{ market }}"{% if market != 'us' %} hidden{% endif %}>
     {% if portfolio.holdings %}
       <div class="section-header">
         <h2>持股總覽 <span class="count">({{ portfolio.holdings|length }} 檔持股)</span></h2>
@@ -4135,16 +4109,14 @@
         </div>
 
         <div class="my-book-card stops">
-          <div class="mb-label">距停損 ≤ 5%</div>
-          {% if portfolio.stop_warnings %}
-          {% for w in portfolio.stop_warnings %}
-          <div class="stop-row tone-{{ w.tone }}">
-            <a href="#{{ w.symbol|ticker_anchor }}">{{ w.symbol }}</a>
-            <span class="detail">現價 ${{ "%.2f"|format(w.last) }} / 停損 ${{ "%.2f"|format(w.stop_loss) }}</span>
-            <span>{{ w.distance_pct|format_pct }}</span>
+          <div class="mb-label">持股停損狀態</div>
+          {% for row in holding_reviews[market].stops %}
+          <div class="stop-row{% if row.breached %} tone-danger{% elif row.state != 'ACTIVE_SAFE' %} tone-warn{% endif %}" data-holding-stop="{{ row.state }}">
+            <a href="#{{ row.symbol|ticker_anchor }}">{{ row.symbol }}</a>
+            <span>{{ row.label }}{% if row.mark is not none %} · 收盤 {{ row.mark|metric_value }}{% endif %}</span>
+            <span class="detail">{% if row.stop is not none %}{{ row.basis }} {{ row.currency }} {{ row.stop|metric_value }}{% if row.distance_pct is not none %}（{{ row.distance_pct|format_pct }}）{% endif %}{% elif row.price_ready %}估算資料不足{% endif %}</span>
           </div>
           {% endfor %}
-          {% else %}<div class="mb-empty">所有持股均高於停損安全距離。</div>{% endif %}
         </div>
       </div>
 
@@ -4153,25 +4125,15 @@
     {% endfor %}
     </details>
     </section>
-    <nav class="toc" aria-label="Sections">
-      <a href="#morning-actions">今日行動</a>
+    <nav class="toc" aria-label="報表導覽">
       <a href="#data-health-gate">資料健康</a>
+      <a href="#morning-actions">今日行動</a>
+      <a href="#portfolio-overview">組合與持股</a>
       <a href="#strategy-screener">策略選股</a>
-      <a href="#portfolio-heat">&#x7D44;&#x5408;&#x98A8;&#x96AA;</a>
-      <a href="#right-side-validation">&#x53F3;&#x5074;&#x9A57;&#x8B49;</a>
-      <a href="#trade-journal">&#x4EA4;&#x6613;&#x65E5;&#x8A8C;</a>
-      <a href="#hero">盤前快照</a>
-      <a href="#todays-focus">焦點</a>
-      {% if portfolio and portfolio.holdings %}<a href="#my-book" class="toc-pill" style="background:var(--info-bg);color:var(--info)">持股 {{ portfolio.holdings|length }}</a>{% elif book_today %}<a href="#book-today">持股</a>{% endif %}
-      {% if overextended %}<a href="#overextended" class="toc-pill">過熱 {{ overextended|length }}</a>{% endif %}
-      {% if rule_alerts %}<a href="#rule-alerts" class="toc-pill">警示 {{ rule_alerts|length }}</a>{% endif %}
-      {% if report.warnings %}<a href="#global-warnings" class="toc-pill">管線紀錄</a>{% endif %}
-      {% if data_quality.flagged %}<a href="#data-quality" class="toc-pill">資料 {{ data_quality.flagged|length }}</a>{% endif %}
-      <a href="#macro">總經</a>
+      <a href="#market-overview">盤勢</a>
       <a href="#earnings">財報</a>
-      <a href="#news">新聞 ({{ important_news|length }})</a>
-      <a href="#valuation">估值</a>
-      <a href="#tickers">個股 ({{ report.ticker_reports|length }})</a>
+      <a href="#trade-journal">交易日誌</a>
+      <a href="#tickers">個股</a>
     </nav>
 
     <section id="strategy-screener" class="section strategy-screener" aria-label="策略選股雷達">
@@ -4203,9 +4165,18 @@
               <span class="strategy-company">{{ row.company }}</span>
             </a>
             {% set row_health_trend = score_trend(row.ticker, 'health') if strategy.key == 'overall' else None %}
-            <span class="strategy-score health-tone-{{ row.health.tone }}" title="五維健診 {{ row.health.score if row.health.score is not none else 'N/A' }}/100{% if row_health_trend %} · {{ row_health_trend.title }}{% endif %}">
-              {{ row.score }}{% if row_health_trend %}<span class="score-trend {{ row_health_trend.css_class }}" aria-label="{{ row_health_trend.title }}">{{ row_health_trend.arrow }} {{ row_health_trend.delta_label }}</span>{% endif %}
-            </span>
+            <div class="strategy-rating">
+              {% if strategy.key == 'overall' %}
+              <span class="strategy-score-caption">五維健診</span>
+              <span class="strategy-score health-tone-{{ row.health.tone }}" data-health-score title="五維健診 {{ row.score }}/100">
+                {{ row.score }}{% if row_health_trend %}<span class="score-trend {{ row_health_trend.css_class }}" aria-label="{{ row_health_trend.title }}">{{ row_health_trend.arrow }} {{ row_health_trend.delta_label }}</span>{% endif %}
+              </span>
+              {% else %}
+              <span class="strategy-score-caption">策略分</span>
+              <span class="strategy-score strategy-score-neutral" data-strategy-score>{{ row.score }}</span>
+              <span class="strategy-health health-tone-{{ row.health.tone }}" data-health-score title="五維健診{% if row.health.score is not none %} {{ row.health.score }}/100{% else %}資料不足{% endif %}">健診 {{ row.health.score if row.health.score is not none else '—' }}</span>
+              {% endif %}
+            </div>
             <div class="health-dimension-strip" aria-label="五維健診">
               {% for dimension in row.health.dimensions %}
               <span class="health-mini health-tone-{{ dimension.tone }}" title="{{ dimension.label }}：{% if dimension.score is not none %}{{ dimension.score }} 分{% else %}資料不足{% endif %}{% if dimension.evidence %} · {{ dimension.evidence|join('；') }}{% endif %}">
@@ -4215,6 +4186,7 @@
               {% endfor %}
             </div>
             <div class="strategy-reason">
+              {% if row.breakout_status %}<strong data-breakout-review>{{ row.breakout_status }}{% if row.rsi is not none %} · RSI {{ "%.2f"|format(row.rsi) }}{% endif %}</strong> · {% endif %}
               {{ row.reason }}
               <span class="strategy-action">下一步：{{ row.action }}</span>
             </div>
@@ -4254,6 +4226,10 @@
                 {% if row.get('near_ma') %} · 接近 10MA{% endif %}
               </span>
               <span>{{ row.reason }} · {{ row.quality_label }}{% if row.position_status != 'holding' %} · 持倉待確認{% endif %}
+                {% if row.quality == 'SOURCE_CONFLICT' and row.get('comparison_basis_review') %}
+                {% set bases = {'SPLIT_ADJUSTED': '拆股調整', 'RAW': '原始價格', 'UNKNOWN': '口徑待確認'} %}
+                <br><span class="sma10-meta" data-sma10-basis-gap>{% for source in row.comparison_sma10 %}{{ source.source }} {{ '%.4f'|format(source.average) }}（{{ bases.get(source.basis, source.basis) }}）{% if not loop.last %} · {% endif %}{% endfor %}</span>
+                {% endif %}
                 {% if row.get('sources') %}<br><span class="sma10-meta">來源：{% for source in row.sources %}{{ source.source }}（{{ source.as_of_date }}）{% if not loop.last %}、{% endif %}{% endfor %}</span>{% endif %}
               </span>
             </li>
@@ -4267,6 +4243,7 @@
       </div>
       {% endif %}
     </section>
+    <section id="market-overview" aria-label="盤勢">
       {% if us_margin.visible %}
       <div id="us-margin-context" class="taiwan-margin-context us-margin-context tone-{{ us_margin.tone }}" data-market-context="us" hidden>
         <div class="taiwan-margin-heading">
@@ -4328,7 +4305,7 @@
                 <div><span>上市櫃成交額</span><strong>{{ taiwan_market.turnover_label }}</strong></div>
                 <div><span>上漲家數</span><strong class="change change-pos">{{ taiwan_market.advancers }}</strong></div>
                 <div><span>下跌家數</span><strong class="change change-neg">{{ taiwan_market.decliners }}</strong></div>
-                <div><span>上漲比率</span><strong class="change change-{{ taiwan_market.breadth_tone }}">{{ taiwan_market.advancer_ratio_label }}</strong></div>
+                <div><span>上漲比率</span><strong class="change change-{{ {'good': 'pos', 'mixed': 'flat', 'danger': 'neg'}[taiwan_market.breadth_tone] }}">{{ taiwan_market.advancer_ratio_label }}</strong></div>
                 <div><span>漲停 / 跌停</span><strong>{{ taiwan_market.limit_up }} / {{ taiwan_market.limit_down }}</strong></div>
               </div>
             </div>
@@ -4511,24 +4488,8 @@
         </div>
       </div>
       {% endif %}
-    <details class="section daily-evidence"><summary>市場摘要明細</summary>
-    <section id="daily-summary-evidence" class="section daily-summary {{ daily_summary.tone }}" aria-label="Daily summary">
-      <div class="daily-summary-head">
-        <h2>今日摘要</h2>
-        <span id="market-summary-detail" class="daily-summary-detail">{{ daily_summary.headline }} · {{ daily_summary.detail }}</span>
-      </div>
+    <details id="daily-summary-evidence" class="section daily-summary daily-evidence"><summary>市場摘要明細</summary>
       <div class="daily-summary-body">
-        <ul id="market-summary-list" class="daily-summary-list">
-          {% for item in daily_summary["items"] %}
-          <li class="daily-summary-item {{ item.tone }}">
-            <a href="{{ item.anchor }}">
-              <span class="daily-summary-label">{{ item.label }}</span>
-              <span class="daily-summary-title">{{ item.headline }}</span>
-              <span class="daily-summary-text">{{ item.detail }}</span>
-            </a>
-          </li>
-          {% endfor %}
-        </ul>
         <div class="brief-metrics" aria-label="Key metrics">
           <div class="brief-metric {% if summary.hot_count %}alert danger{% endif %}"><span class="brief-metric-value">{{ summary.hot_count }}</span><span class="brief-metric-label">熱點</span></div>
           <div class="brief-metric {% if summary.premarket_gap_count %}alert{% endif %}"><span class="brief-metric-value">{{ summary.premarket_gap_count }}</span><span class="brief-metric-label">盤前缺口</span></div>
@@ -4538,9 +4499,8 @@
           <div class="brief-metric {% if summary.rsi_overbought_count or summary.rsi_oversold_count %}alert{% endif %}"><span class="brief-metric-value">{{ summary.rsi_overbought_count }} / {{ summary.rsi_oversold_count }}</span><span class="brief-metric-label">RSI 高/低</span></div>
         </div>
       </div>
-    </section>
-
     </details>
+    </section>
     <details id="right-side-validation" class="section signal-validation analysis-tool">
       <summary class="analysis-tool-summary">
         <span class="analysis-tool-title">&#x7B56;&#x7565;&#x9A57;&#x8B49;</span>
@@ -4708,56 +4668,6 @@
         </div>
         {% endif %}
       </aside>
-    </section>    </details>
-
-
-    <details class="section daily-evidence"><summary>決策依據明細</summary>
-    <section id="todays-focus" class="section section-primary">
-      <div class="section-header">
-        <h2>決策清單</h2>
-      </div>
-      <div class="focus-grid">
-        <div class="focus-column review">
-          <h3><span class="focus-icon">1</span>先處理</h3>
-          {% if todays_focus.review_first %}
-          <ul class="focus-list">
-            {% for row in todays_focus.review_first %}
-            <li><span class="focus-rank">{{ loop.index }}</span><span><a href="#{{ row.item.ticker.symbol|ticker_anchor }}">{{ row.item.ticker.symbol }}</a><span class="focus-reason">{{ row.reasons|join(' | ')|zh_text }}</span></span></li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="section-empty">目前沒有需要立刻處理的個股。</div>{% endif %}
-        </div>
-        <div class="focus-column chase">
-          <h3><span class="focus-icon">2</span>事件前暫停</h3>
-          {% if todays_focus.no_action_before_event %}
-          <ul class="focus-list">
-            {% for row in todays_focus.no_action_before_event %}
-            <li><span class="focus-rank">{{ loop.index }}</span><span><a href="#{{ row.item.ticker.symbol|ticker_anchor }}">{{ row.item.ticker.symbol }}</a><span class="focus-reason">{{ row.reasons|join(' | ')|zh_text }}</span></span></li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="section-empty">沒有因事件窗口需要暫停操作的個股。</div>{% endif %}
-        </div>
-        <div class="focus-column pullback">
-          <h3><span class="focus-icon">3</span>回檔機會</h3>
-          {% if todays_focus.pullback_setup %}
-          <ul class="focus-list">
-            {% for row in todays_focus.pullback_setup %}
-            <li><span class="focus-rank">{{ loop.index }}</span><span><a href="#{{ row.item.ticker.symbol|ticker_anchor }}">{{ row.item.ticker.symbol }}</a><span class="focus-reason">{{ row.reasons|join(' | ')|zh_text }}</span></span></li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="section-empty">目前沒有乾淨的回檔機會。</div>{% endif %}
-        </div>
-        <div class="focus-column chase">
-          <h3><span class="focus-icon">!</span>避免追高</h3>
-          {% if todays_focus.avoid_chase %}
-          <ul class="focus-list">
-            {% for row in todays_focus.avoid_chase %}
-            <li><span class="focus-rank">{{ loop.index }}</span><span><a href="#{{ row.item.ticker.symbol|ticker_anchor }}">{{ row.item.ticker.symbol }}</a><span class="focus-reason">{{ row.reasons|join(' | ')|zh_text }}</span></span></li>
-            {% endfor %}
-          </ul>
-          {% else %}<div class="section-empty">目前沒有明顯追高風險。</div>{% endif %}
-        </div>
-      </div>
     </section>    </details>
 
 
@@ -5338,6 +5248,7 @@
         </a>
         {% endfor %}
       </div>
+      <div class="section-empty" data-earnings-market-empty hidden>此市場未來 7 天沒有已知財報日期。</div>
       {% else %}
       <div class="section-empty">未來 7 天沒有已知財報日期。</div>
       {% endif %}
@@ -5582,7 +5493,9 @@
         {% set framework = insights.framework %}
         {% set price_regime = insights.price_regime %}
         {% set execution = item|execution_plan %}
-        {% set structure_chart = item|price_structure_chart %}
+        {% set price_gate = item|price_guard %}
+        {% set overdue_close = price_gate.price_date and price_gate.expected_date and price_gate.price_date < price_gate.expected_date %}
+        {% set structure_chart = structure_charts.get(item.ticker.symbol) %}
         {% set moving_averages = item|moving_average_snapshot %}
         {% set health = item|stock_health %}
         {% set health_score_trend = score_trend(item.ticker.symbol, 'health') %}
@@ -5593,6 +5506,7 @@
               <div class="ticker-symbol">{{ item.ticker.display_symbol }}<span class="market-badge">{{ item.ticker.market|market_label }}</span></div>
               <div class="ticker-name">{{ item.ticker.company_name }}<span class="currency-code">{{ item.ticker.currency }}</span></div>
               <div data-report-field="price_provenance" class="muted price-asof">{{ item|price_provenance }}</div>
+              {% if overdue_close %}<div class="price-freshness-warning" data-ticker-price-lag>收盤待更新 · 應有交易日 {{ price_gate.expected_date.isoformat() }}</div>{% endif %}
               {% set related = related_tickers.get(item.ticker.symbol, []) %}
               {% if related %}
               <div class="cross-market-links">
@@ -5869,14 +5783,48 @@
                 {% endfor %}
               </ul>
             </details>
-            {% if structure_chart %}
-            <details class="price-structure">
-              <summary>&#x67E5;&#x770B; 60 &#x65E5;&#x50F9;&#x91CF;&#x7D50;&#x69CB;</summary>
-              {{ structure_chart|safe }}
-              <div class="price-chart-legend"><span>&#x6536;&#x76E4;&#x50F9;</span><span class="sma20">20 &#x65E5;&#x7DDA;</span><span class="sma60">60 &#x65E5;&#x7DDA;</span><span class="pivot">&#x7A81;&#x7834;&#x4F4D;</span><span class="stop">&#x505C;&#x640D;</span><span class="adam">&#x4E9E;&#x7576;&#x53CD;&#x5C04;&#x60C5;&#x5883;&#xFF08;&#x4E0D;&#x8A08;&#x5206;&#xFF09;</span></div>
-            </details>
-            {% endif %}
           </div>
+          {% endif %}
+
+          {% if structure_chart %}
+          {% set latest = structure_chart.dated_prices[0] %}
+          <details class="price-structure" data-price-chart="{{ item.ticker.symbol }}">
+            <summary>查看 {{ structure_chart.count }} 日價量結構{% if overdue_close %}（收盤待更新）{% endif %}</summary>
+            {% if overdue_close %}<p class="price-freshness-warning" data-chart-price-lag>圖表使用歷史資料。請等 {{ price_gate.expected_date.isoformat() }} 收盤更新後，再用價位規劃操作。</p>
+            {% elif price_gate.passed %}<p class="price-freshness-warning price-chart-expiry">本版之後已有新交易日，請重新開啟更新後的報表再查看操作價位。</p>{% endif %}
+            <p class="price-chart-caption">收盤日 <time datetime="{{ structure_chart.last }}">{{ structure_chart.last }}</time> · 價格 {{ structure_chart.currency }}</p>
+            <dl class="price-chart-values">
+              <div><dt>收盤價</dt><dd>{{ latest[1] }}</dd></div>
+              <div class="sma20"><dt>20 日線</dt><dd>{{ latest[2] }}</dd></div>
+              <div class="sma60"><dt>60 日線</dt><dd>{{ latest[3] }}</dd></div>
+              <div><dt>成交量{% if structure_chart.volume_unit %}（{{ structure_chart.volume_unit }}）{% endif %}</dt><dd>{{ latest[4] }}</dd></div>
+              {% for level in structure_chart.reference_values %}
+              <div class="{{ level.kind }}"><dt>{{ level.label }}</dt><dd>{{ level.value }}{% if level.off_scale %} <small>圖外</small>{% endif %}</dd></div>
+              {% endfor %}
+            </dl>
+            <div data-price-plot></div>
+            <noscript><p class="muted">啟用 JavaScript 可展開走勢圖及逐日明細。</p></noscript>
+            <div class="price-chart-dates" style="padding-inline: {{ structure_chart.date_inset_left }}% {{ structure_chart.date_inset_right }}%">
+              <time datetime="{{ structure_chart.first }}">{{ structure_chart.first }}</time>
+              <time datetime="{{ structure_chart.last }}">{{ structure_chart.last }}</time>
+            </div>
+            <div class="price-chart-legend">
+              <span>收盤價</span>
+              {% if structure_chart.has_sma20 %}<span class="sma20">20 日線</span>{% endif %}
+              {% if structure_chart.has_sma60 %}<span class="sma60">60 日線</span>{% endif %}
+              {% for level in structure_chart.reference_values if level.drawn %}<span class="{{ level.kind }}">{{ level.label }}</span>{% endfor %}
+              {% if structure_chart.projection_days %}<span class="adam">亞當反射情境 +{{ structure_chart.projection_days }}D（不計分）</span>{% endif %}
+            </div>
+            <details class="price-chart-history">
+              <summary>查看每日價格與成交量</summary>
+              <div class="price-chart-table-wrap">
+                <table class="price-chart-table">
+                  <thead><tr><th scope="col">交易日</th><th scope="col">收盤價</th><th scope="col">20 日線</th><th scope="col">60 日線</th><th scope="col">成交量</th></tr></thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </details>
+          </details>
           {% endif %}
 
           <details class="card-secondary position-details">
@@ -5912,6 +5860,18 @@
               </div>
               {% endif %}
             </div>
+            {% set holding_review = holding_reviews[item.ticker.market|market_bucket].by_symbol.get(item.ticker.symbol) %}
+            {% if holding_review and holding_review.repair %}
+            {% set repair = holding_review.repair %}
+            <div class="repair-evidence" data-holding-repair>
+              <strong>結構修復追蹤 · {{ repair.loss_pct|format_pct }}</strong>
+              <ul>
+                {% if item.ticker.market == 'us' %}<li>10MA · {% if repair.days10 is not none %}{% if repair.days10 %}收在均線之上或等於均線 {{ '至少 ' if not repair.exact10 else '' }}{{ repair.days10 }} 個交易日{% else %}收盤仍低於均線{% endif %}（雙來源）{% elif repair.quality10 %}天數待確認（{{ repair.quality10 }}）{% else %}未納入雙來源監控{% endif %}</li>{% endif %}
+                <li>20MA · {% if repair.days20 is none %}資料待確認{% elif not repair.days20 %}收盤仍低於均線{% else %}收在均線之上或等於均線 {{ '至少 ' if not repair.exact20 else '' }}{{ repair.days20 }} 個交易日{% endif %}</li>
+                <li>反彈壓力參考 · {% for level in repair.resistance %}{{ item.ticker.currency }} {{ level.price|metric_value }}（{{ level.basis }}）{% if not loop.last %}、{% endif %}{% else %}尚無可用價位{% endfor %}</li>
+              </ul>
+            </div>
+            {% endif %}
           </details>
 
           <div class="position-live" data-position-live="{{ item.ticker.symbol }}">
@@ -6935,62 +6895,6 @@
         return found;
       }
 
-      function updateMarketSummary(selectedCards, values) {
-        var labels = { us: "美股", taiwan: "台股", crypto: "加密貨幣" };
-        var list = document.getElementById("market-summary-list");
-        var detail = document.getElementById("market-summary-detail");
-        var section = document.getElementById("daily-summary-evidence");
-        function priority(card) {
-          var stateWeight = { hot: 500, warn: 420, warm: 260, quiet: 80 }[card.dataset.state] || 0;
-          var earningsDays = parseInt(card.dataset.earningsDays, 10);
-          var earningsWeight = !isNaN(earningsDays) && earningsDays >= 0 && earningsDays <= 7 ? 180 - earningsDays * 12 : 0;
-          return stateWeight + earningsWeight + (card.dataset.hasRisk === "1" ? 220 : 0) +
-            (parseInt(card.dataset.newsCount, 10) || 0) * 18 +
-            (parseFloat(card.dataset.attentionScore) || 0) +
-            (card.dataset.positionStatus === "holding" ? 35 : 0) +
-            (parseFloat(card.dataset.technicalPriority) || 0) * 20;
-        }
-        var ranked = selectedCards.slice().sort(function (a, b) {
-          return priority(b) - priority(a) || symbol(a).localeCompare(symbol(b));
-        });
-        var attention = selectedCards.filter(function (card) { return card.dataset.state === "hot" || card.dataset.state === "warn" || card.dataset.hasRisk === "1" || (parseFloat(card.dataset.technicalPriority) || 0) >= 4; }).length;
-        if (detail) detail.textContent = labels[activeMarket] + " " + selectedCards.length + " 檔 · " + attention + " 檔需優先留意 · " + values["market-stat-news"] + " 則新聞";
-        if (section) {
-          section.classList.remove("danger", "warn", "info");
-          section.classList.add(attention > 0 ? "warn" : "info");
-        }
-        if (!list) return;
-        if (!ranked.length) {
-          list.innerHTML = '<li class="daily-summary-item"><span class="daily-summary-text">目前市場沒有追蹤標的。</span></li>';
-          return;
-        }
-        list.innerHTML = ranked.slice(0, 3).map(function (card, index) {
-          var rawSymbol = symbol(card);
-          var displaySymbol = rawSymbol.replace(/\.(TW|TWO)$/i, "").replace(/-USD$/i, "");
-          var nameNode = card.querySelector(".ticker-name");
-          var company = nameNode && nameNode.childNodes.length ? String(nameNode.childNodes[0].textContent || "").trim() : (card.dataset.company || "");
-          var earningsDays = parseInt(card.dataset.earningsDays, 10);
-          var news = parseInt(card.dataset.newsCount, 10) || 0;
-          var technicalPriority = parseFloat(card.dataset.technicalPriority) || 0;
-          var technicalLabel = card.dataset.technicalLabel || "";
-          var reasons = [];
-          if (card.dataset.hasRisk === "1") reasons.push("出現風險訊號");
-          if (!isNaN(earningsDays) && earningsDays >= 0 && earningsDays <= 7) reasons.push(earningsDays === 0 ? "今日財報" : earningsDays + " 天內財報");
-          if (news > 0) reasons.push(news + " 則新聞");
-          if (card.dataset.positionStatus === "holding") reasons.push("持有部位");
-          if (technicalPriority >= 4 && technicalLabel) reasons.push(technicalLabel);
-          if (!reasons.length) reasons.push("例行觀察");
-          var action = card.dataset.hasRisk === "1" ? "檢查風險與持股計畫" :
-            (!isNaN(earningsDays) && earningsDays >= 0 && earningsDays <= 7) ? "確認財報預期" :
-            news > 0 ? "閱讀最新消息" : technicalPriority >= 4 ? "\u67e5\u770b\u6280\u8853\u4f9d\u64da" : "更新研究狀態";
-          var tone = card.dataset.hasRisk === "1" || card.dataset.state === "hot" ? "danger" : card.dataset.state === "warn" ? "warn" : "info";
-          return '<li class="daily-summary-item ' + tone + '"><a href="#' + escapeHtml(card.id) + '">' +
-            '<span class="daily-summary-label">' + (index === 0 ? "優先檢視" : "接續追蹤") + '</span>' +
-            '<span class="daily-summary-title">' + escapeHtml(displaySymbol + " " + company) + '</span>' +
-            '<span class="daily-summary-text">' + escapeHtml(reasons.join(" · ")) + ' · <span class="market-summary-action">' + escapeHtml(action) + '</span></span>' +
-            '</a></li>';
-        }).join("");
-      }
       function updatePortfolioRisk() {
         var section = document.getElementById("portfolio-heat");
         if (!section) return;
@@ -7057,8 +6961,8 @@
         });
 
         var selectors = [
-          "#strategy-screener .strategy-screen-row[data-market]", "#morning-actions .morning-action", "#daily-summary .daily-summary-item", "#hero .hero-card",
-          ".command-alert", "#todays-focus .focus-list li", "#capital-allocation tbody tr",
+          "#strategy-screener .strategy-screen-row[data-market]", "#hero .hero-card",
+          ".command-alert", "#capital-allocation tbody tr",
           "#research-queue .focus-list li", "#today-catalysts li", "#post-earnings-scoreboard tbody tr",
           "#overextended li", "#rule-alerts li", "#earnings .earnings-pill",
           "#news-clusters .cluster-item", "#news .news-item", "#valuation-rows tr",
@@ -7072,10 +6976,9 @@
         });
 
         var scopedSections = [
-          ["todays-focus", ".focus-list li"],
           ["capital-allocation", "tbody tr"], ["research-queue", ".focus-list li"],
           ["today-catalysts", "li"], ["post-earnings-scoreboard", "tbody tr"],
-          ["overextended", "li"], ["rule-alerts", "li"], ["earnings", ".earnings-pill"],
+          ["overextended", "li"], ["rule-alerts", "li"],
           ["news-clusters", ".cluster-item"], ["news", ".news-item"], ["valuation", "#valuation-rows tr"],
           ["changes", ".change-item"], ["changes-30d", ".change-item"], ["rule-alerts", ".alert-item"],
           ["data-quality", "tbody tr"], ["book-today", ".morning-tile"], ["book-impact", "tbody tr"]
@@ -7111,8 +7014,6 @@
 
         updatePortfolioRisk();
 
-        updateMarketSummary(selectedCards, values);
-
         var valuationCount = document.querySelector("#valuation h2 .count");
         if (valuationCount) valuationCount.textContent = "(" + selectedCards.length + " \u6a94)";
         var newsCount = document.querySelector("#news h2 .count");
@@ -7141,10 +7042,10 @@
         if (headerMacroSeparator) headerMacroSeparator.classList.toggle("is-market-hidden", activeMarket !== "us");
         var marketSummaryMacro = document.getElementById("market-summary-macro");
         if (marketSummaryMacro) marketSummaryMacro.classList.toggle("is-market-hidden", activeMarket !== "us");
-        Array.prototype.forEach.call(document.querySelectorAll(".toc a[href^='#']"), function (link) {
-          var section = document.querySelector(link.getAttribute("href"));
-          link.classList.toggle("is-market-hidden", !!section && (section.classList.contains("is-market-hidden") || section.classList.contains("is-market-empty")));
-        });
+        var earningsEmpty = document.querySelector("[data-earnings-market-empty]");
+        if (earningsEmpty) {
+          earningsEmpty.hidden = !!document.querySelector("#earnings .earnings-pill:not(.is-market-hidden)");
+        }
       }
 
       function applyFilters() {
@@ -8284,10 +8185,13 @@
         marketTabs.forEach(function (tab, index) {
           tab.addEventListener("click", function () { selectMarket(tab.dataset.marketTab); });
           tab.addEventListener("keydown", function (event) {
-            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            var next;
+            if (event.key === "Home") next = 0;
+            else if (event.key === "End") next = marketTabs.length - 1;
+            else if (event.key === "ArrowLeft") next = (index + marketTabs.length - 1) % marketTabs.length;
+            else if (event.key === "ArrowRight") next = (index + 1) % marketTabs.length;
+            else return;
             event.preventDefault();
-            var offset = event.key === "ArrowRight" ? 1 : -1;
-            var next = (index + offset + marketTabs.length) % marketTabs.length;
             marketTabs[next].focus();
             selectMarket(marketTabs[next].dataset.marketTab);
           });
@@ -9222,5 +9126,9 @@
       });
     })();
   </script>
+  {% if chart_payload %}
+  <script id="market-data" type="application/json">{{ chart_payload|tojson }}</script>
+  <script>{% include "price_chart.js.j2" %}</script>
+  {% endif %}
 </body>
 </html>

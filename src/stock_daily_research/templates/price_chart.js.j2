@@ -1,0 +1,71 @@
+    (function () {
+      const source = document.getElementById("market-data");
+      if (!source) return;
+      let data;
+
+      function drawPriceChart(container, plot) {
+        const namespace = "http://www.w3.org/2000/svg";
+        function add(parent, tag, attrs, label) {
+          const element = document.createElementNS(namespace, tag);
+          Object.entries(attrs).forEach(([key, val]) => element.setAttribute(key, val));
+          if (label != null) element.textContent = label;
+          parent.append(element);
+          return element;
+        }
+        const svg = add(container, "svg", {
+          class: "price-structure-svg", viewBox: `0 0 ${plot.width} ${plot.height}`,
+          role: "img", "aria-label": "歷史收盤價、均線與成交量"
+        });
+        function horizontal(className, end, y) {
+          add(svg, "line", {class:className, x1:plot.left, x2:end, y1:y, y2:y});
+        }
+        for (const [y, label] of plot.ticks) {
+          horizontal("price-chart-gridline", plot.right, y);
+          add(svg, "text", {class:"price-chart-tick", x:plot.left-6, y,
+                           "text-anchor":"end", "dominant-baseline":"middle"}, label);
+        }
+        horizontal("price-chart-gridline", plot.right, plot.volume_top-7);
+        add(svg, "text", {class:"price-chart-tick", x:plot.left-6, y:plot.volume_top+14,
+                          "text-anchor":"end"}, "成交量");
+        const bars = add(svg, "g", {class:"price-volume-bars"});
+        for (const [x,y,height] of plot.bars) {
+          add(bars, "rect", {x, y, width:plot.bar_width, height});
+        }
+        for (const [kind, y] of plot.levels) horizontal("price-level-"+kind, plot.history_end, y);
+        if (plot.paths.adam.length) {
+          add(svg, "line", {class:"price-chart-scenario-divider", x1:plot.history_end,
+            x2:plot.history_end, y1:plot.price_top, y2:plot.volume_bottom});
+        }
+        for (const kind of ["sma60", "sma20", "close", "adam"]) {
+          for (const points of plot.paths[kind]) add(svg, "polyline", {class:"price-line-"+kind, points});
+        }
+        add(svg, "circle", {class:"price-last-dot", cx:plot.history_end, cy:plot.last_y, r:3});
+      }
+
+      function drawDailyRows(body, history) {
+        const fragment = document.createDocumentFragment();
+        for (const [date, ...values] of history) {
+          const row = document.createElement("tr");
+          const heading = document.createElement("th");
+          heading.scope = "row";
+          heading.textContent = date;
+          row.append(heading);
+          for (const value of values) row.insertCell().textContent = value;
+          fragment.append(row);
+        }
+        body.append(fragment);
+      }
+
+      document.addEventListener("toggle", function (event) {
+        const details = event.target;
+        if (!(details instanceof HTMLDetailsElement) || !details.open || details.dataset.chartRendered) return;
+        const chart = details.closest("[data-price-chart]");
+        if (!chart || (details !== chart && !details.classList.contains("price-chart-history"))) return;
+        data ??= JSON.parse(source.textContent);
+        const item = data[chart.dataset.priceChart];
+        if (!item) return;
+        if (details === chart) drawPriceChart(chart.querySelector("[data-price-plot]"), item.plot);
+        else drawDailyRows(details.querySelector("tbody"), item.history);
+        details.dataset.chartRendered = "1";
+      }, true);
+    })();

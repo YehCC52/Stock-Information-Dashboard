@@ -126,7 +126,7 @@ run_backtest.py
 | `src/stock_daily_research/backtest_report.py` | Separate HTML/Markdown/JSON artifacts with compact robustness evidence |
 | `src/stock_daily_research/taiwan_market.py`, `taifex.py`, `us_margin.py` | Taiwan disclosures, futures positioning and FINRA margin data |
 | `src/stock_daily_research/kraken.py` | Public crypto daily-price fallback |
-| `src/stock_daily_research/templates/daily_report.html.j2` | Static UI, responsive CSS, and local-only interactivity |
+| `src/stock_daily_research/templates/daily_report.html.j2`, `price_chart.js.j2` | Static UI, responsive styles, and on-demand charts from embedded data |
 | `src/stock_daily_research/api_server.py`, `local_auth.py` | Local research-state API on `127.0.0.1:8765` and token handling |
 | `scripts/run_daily_resilient.py`, `scripts/check_report_quality.py` | Scheduled/retry orchestration and report acceptance |
 | `tests/` | Unit and integration coverage |
@@ -176,11 +176,14 @@ The five-dimension diagnostic and strategy screener live in `report.py`.
 - Do not let a missing fundamental dimension punish ETFs or crypto.
 - A strategy match is a candidate for review, not a buy/sell instruction.
 - Keep the three top sections in this order: per-market data health, deduplicated actions, and market-scoped portfolio risk/holdings. Keep pipeline diagnostics in the health details.
+- Show each ticker once in its market's action list. Put holdings under holding risk and other tickers under watch signals. Keep the reason for each stop, event, 10MA reference, or right-side check on that ticker's row. Use `dashboard_markets` to assemble these rows.
 - Taiwan company fundamentals use the dated TWSE/TPEx monthly revenue changes. BTC and ETH each show their own settled funding, US spot ETF flows and global market share with observation time and source.
 - Quarantine daily moves of 40% or more in either direction. Project documented splits from a dated holding basis while conserving total cost. Structural stop estimates are for stress tests. Apply the configured correlation cap to same-market groups above 0.85 with at least 20 aligned daily returns.
+- Distinguish configured stops, estimates for unset stops, and unverified prices. Include concentration and nearby earnings in holding-review priority. Show structure-repair evidence when unrealized losses reach 20% and the close is verified.
 - The local research API reads authenticated snapshots and accepts versioned field patches. Exercise a stale revision, existing review metadata and an independent remote read when changing synchronization.
 - Use US 10MA and its 2% proximity flag only for holding-risk review. Keep them out of right-side entry scores, ranking, and execution gates. Reuse the existing breakout and pullback checks in the priority summary.
 - Confirm the completed session, instrument, price basis, and both sources' below-MA streak before emitting a 10MA reduction reference. Keep the 60-close coverage check independent of the signal lookback.
+- A dual-source 10MA gap above 0.5% of the higher mean requires a price-basis review. Suspend the reduction reference until the sources agree within the existing close and streak checks.
 - Persist a signal before evaluating future performance. Never use future data when generating a historical signal.
 - Historical backtest signals may use only rows through the signal close; fills occur no earlier than the next session open.
 - If stop and target are both inside one daily bar, resolve the stop first.
@@ -202,6 +205,9 @@ The five-dimension diagnostic and strategy screener live in `report.py`.
 - Preserve offline HTML, dark/light themes, print behavior, and localStorage interactions.
 - Test at desktop and at 760px/480px. Text, scores, buttons, and market stats must not overlap or create horizontal page overflow.
 - Use the existing market switch event (`stock-daily:market`) for market-scoped UI.
+- Keep the eight primary report links for data health, daily actions, portfolio and holdings, strategy, market context, earnings, trade journal, and ticker detail. Check keyboard market switching, selected states, and tab-to-panel references.
+- In the overall screener, the displayed score and its color both describe five-dimension health. Substrategies show a neutral strategy score and a separately labeled health score with its own tone. Explain that a larger risk-first score means a higher review priority.
+- Render chart labels and prices in Python. Keep the dated values in the report's embedded JSON and insert charts and daily rows when expanded.
 - A new feature must pass at least three of these checks:
   - changes a daily decision;
   - uses reliable available data;
@@ -214,6 +220,7 @@ The five-dimension diagnostic and strategy screener live in `report.py`.
 - Cache before network, set timeouts, retry transient failures, and do not retry expected 4xx capability gaps.
 - Isolate failures into warnings so one ticker/provider cannot abort the report.
 - Preserve `source`, `as_of_date`, and retrieval timestamps.
+- When a US close is missing or delayed, check Nasdaq history and Yahoo Chart independently of fundamentals probes. Prefer the newest completed session at the report cutoff and preserve source, dates, and periods for carried company fields.
 - Prefer official Taiwan disclosures for Taiwan-specific fields.
 - yfinance is an unofficial personal-use source; always retain last-known-good fallback behavior.
 
@@ -234,7 +241,7 @@ Scale tests with the change:
 | Trading workflow | `tests/test_trading_workflow.py` |
 | US 10MA | `tests/test_sma10.py` and browser coverage for entry/risk separation, market tabs, and expiry |
 | Earnings/periods or execution integrity | relevant `test_earnings*`, `test_period*`, `test_execution_data_integrity.py` and acceptance cases |
-| Daily journal/publication | `tests/test_daily_journal.py` and relevant report acceptance checks |
+| Daily journal/publication | `tests/test_daily_journal.py`, including decision-only summaries, dated fills, and the publication fingerprint |
 
 Before declaring a user-facing report change complete:
 

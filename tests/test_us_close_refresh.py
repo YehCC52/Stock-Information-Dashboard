@@ -66,6 +66,29 @@ def test_stale_nasdaq_close_is_repaired_without_yahoo_metadata(monkeypatch):
     assert any("2026-11-05" in w for w in result.warnings)
 
 
+def test_lagging_yahoo_close_is_repaired_by_nasdaq_without_reusing_old_technicals(monkeypatch):
+    old = snapshot(source="yfinance")
+    latest = replace(snapshot("2026-11-05", 109.5, runner.NASDAQ_US_PRICE_SOURCE),
+                     metrics={"last_close": 109.5, "price_history_as_of_date": "2026-11-05",
+                              "rsi_14": 60.0})
+    requested = []
+
+    def nasdaq(_, *, as_of):
+        requested.append(as_of)
+        return latest
+
+    monkeypatch.setattr(runner, "fetch_nasdaq_us_price_valuation", nasdaq)
+    monkeypatch.setattr(runner, "fetch_yahoo_chart_price_valuation",
+                        lambda *_a, **_kw: pytest.fail("Nasdaq already supplied the target session"))
+    result = fetch(cached_valuation=old, fetch_nasdaq_price_fallback=True)
+    assert requested == [date(2026, 11, 5)]
+    assert result.valuation.source == runner.NASDAQ_US_PRICE_SOURCE
+    assert result.valuation.metrics["last_close"] == 109.5
+    assert result.valuation.metrics["rsi_14"] == 60
+    assert result.valuation.metrics["fundamentals_as_of_dates"]["forward_eps"] == "2026-11-04"
+    assert result.valuation.metrics["forward_pe"] == 18.25
+
+
 def test_chart_price_refresh_preserves_individual_fundamental_origins(monkeypatch):
     # A current company field may be observed on the report date, later than
     # yesterday's price session; those are separate clocks.
@@ -125,6 +148,7 @@ def test_us_repair_does_not_request_other_markets(monkeypatch,market,symbol):
 def test_runner_keeps_chart_fallback_enabled_when_metadata_health_fails(tmp_path,monkeypatch):
     monkeypatch.setattr(runner,"_yahoo_finance_available",lambda:False)
     monkeypatch.setattr(runner,"_nasdaq_finance_available",lambda:False)
+    monkeypatch.setattr(runner,"_nasdaq_history_available",lambda:False)
     monkeypatch.setattr(runner,"get_or_create_local_api_token",lambda:"test")
     seen=[]
     def chart(*a,**kw):
@@ -142,6 +166,34 @@ def test_runner_keeps_chart_fallback_enabled_when_metadata_health_fails(tmp_path
     offline=runner.run_daily(**options,offline=True)
     assert seen==[date(2026,11,5)]
     assert offline.ticker_reports[0].valuation.metrics["last_close"]==90
+
+
+def test_nasdaq_summary_outage_keeps_history_enabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
+    monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: False)
+    monkeypatch.setattr(runner, "get_or_create_local_api_token", lambda: "test")
+
+    class HistoryResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": {"tradesTable": {"rows": [{"date": "11/05/2026"}]}}}
+
+    def history_probe(url, **kwargs):
+        assert url.endswith("/AAPL/historical")
+        assert kwargs["params"]["limit"] == 1
+        return HistoryResponse()
+
+    monkeypatch.setattr(runner.requests, "get", history_probe)
+    monkeypatch.setattr(runner, "fetch_nasdaq_us_price_valuation",
+                        lambda _, **kw: snapshot("2026-11-05", 109.5, runner.NASDAQ_US_PRICE_SOURCE))
+    config = tmp_path / "watch.yaml"
+    config.write_text("tickers:\n  - symbol: NVDA\n    company_name: Nvidia\n")
+    report = runner.run_daily(config, db_path=tmp_path / "db.sqlite3", output_dir=tmp_path / "reports",
+                             fetch_news=False, fetch_macro=False, fetch_taiwan_data=False,
+                             fetch_us_margin=False, progress=False)
+    assert report.ticker_reports[0].valuation.metrics["last_close"] == 109.5
 
 
 def chart_payload():

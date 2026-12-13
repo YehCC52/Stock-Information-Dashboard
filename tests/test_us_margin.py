@@ -145,6 +145,7 @@ def test_live_provider_cache_outage_and_disable_through_runner(tmp_path, monkeyp
     monkeypatch.setattr(runner, "datetime", Clock)
     monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
     monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: False)
+    monkeypatch.setattr(runner, "_nasdaq_history_available", lambda: False)
     monkeypatch.setattr(runner, "get_or_create_local_api_token", lambda: "test")
     config = tmp_path / "watch.yaml"
     config.write_text('tickers:\n  - symbol: NVDA\n    company_name: NVIDIA\n', encoding="utf-8")

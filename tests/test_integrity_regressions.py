@@ -116,6 +116,7 @@ def test_live_fetch_after_run_start_is_included_in_first_report(tmp_path, monkey
     monkeypatch.setattr(runner, "datetime", Clock)
     monkeypatch.setattr(runner, "_yahoo_finance_available", lambda: False)
     monkeypatch.setattr(runner, "_nasdaq_finance_available", lambda: False)
+    monkeypatch.setattr(runner, "_nasdaq_history_available", lambda: False)
     monkeypatch.setattr(runner, "get_or_create_local_api_token", lambda: "test-token")
     live = EarningsDate("META", "Meta", date(2026, 11, 12), "after_market", None, None,
                         None, None, "Nasdaq/Zacks 公開財報日曆（已排程）", AT+timedelta(seconds=30))

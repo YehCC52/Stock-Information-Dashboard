@@ -1,4 +1,7 @@
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+import json
+import re
 
 import pandas as pd
 import pytest
@@ -18,6 +21,7 @@ from stock_daily_research.models import (
     ValuationSnapshot,
 )
 from stock_daily_research.report import (
+    holding_risk_reviews,
     portfolio_risk_overview,
     price_structure_chart,
     render_html_report,
@@ -599,7 +603,7 @@ def test_signal_validation_keeps_zero_sample_market_rows_visible() -> None:
     assert all(market["horizons"][0]["reliable"] is False for market in validation["markets"])
 
 
-def test_price_chart_svg_and_html_workflow_are_rendered() -> None:
+def test_chart_payload_and_html_workflow_are_rendered() -> None:
     item = _item()
     trade = TradeJournalEntry(
         trade_id="nvda-html",
@@ -617,11 +621,14 @@ def test_price_chart_svg_and_html_workflow_are_rendered() -> None:
     chart = price_structure_chart(item)
     html = render_html_report(report)
 
-    assert 'class="price-structure-svg"' in chart
-    assert 'class="price-line-close"' in chart
+    payload = json.loads(re.search(r'<script id="market-data" type="application/json">(.*?)</script>', html, re.S)[1])
+    assert payload["NVDA"]["plot"]["paths"]["close"] == chart["plot"]["paths"]["close"]
+    assert payload["NVDA"]["history"][0] == list(chart["dated_prices"][0])
     assert 'id="trade-journal"' in html
     assert 'class="execution-plan' in html
-    assert 'class="price-structure-svg"' in html
+    assert 'data-price-chart="NVDA"' in html
+    assert '<svg class="price-structure-svg"' not in html
+    assert '<tbody></tbody>' in html
     assert 'stock-daily-trade-journal' in html
     assert 'version: 2' in html
     assert '"fill_id": "nvda-html-buy"' in html
@@ -653,6 +660,30 @@ def test_estimated_stop_preserves_position_and_counts_gap_stress():
     assert risk["currencies"][0]["remaining_budget"] is None
     assert right_side_execution_plan(report, incomplete)["risk_available"] is None
 
+
+def test_holding_reviews_distinguish_formal_stops_estimates_and_unverified_marks():
+    fallback = _item("NVDA", closes=[127.50] * 59 + [127.53],
+                     position=PositionConfig(status="holding", shares=1, avg_cost=175.38))
+    near = _item("NEAR", closes=[104.0] * 59 + [105.0],
+                 position=PositionConfig(status="holding", stop_loss=100.0))
+    safe = _item("SAFE", closes=[105.0] * 59 + [105.01], position=near.ticker.position)
+    stale = _item("STALE", position=near.ticker.position)
+    stale = replace(stale, valuation=replace(stale.valuation, metrics={
+        **stale.valuation.metrics, "price_history_as_of_date": "2026-07-14",
+    }))
+    report = _report([fallback, near, safe, stale])
+    view = holding_risk_reviews(report, portfolio_risk_overview(report))["us"]
+    stops = view["by_symbol"]
+    assert [stops[symbol]["stop"]["state"] for symbol in ("NVDA", "NEAR", "SAFE", "STALE")] == [
+        "UNSET_FALLBACK", "ACTIVE_ALERT", "ACTIVE_SAFE", "PRICE_UNAVAILABLE",
+    ]
+    assert stops["NVDA"]["stop"]["stop"] == pytest.approx(171.38)
+    assert stops["NVDA"]["stop"]["mark"] == 127.53
+    assert stops["NVDA"]["repair"]["days20"] == 60 and not stops["NVDA"]["repair"]["exact20"]
+    assert stops["NVDA"]["repair"]["days10"] is None
+    assert stops["STALE"]["stop"]["distance_pct"] is None and stops["STALE"]["repair"] is None
+    assert view["unset"] == view["estimated_breaches"] == view["formal_alerts"] == view["unavailable"] == 1
+    assert not view["all_safe"]
 
 def test_correlation_limit_is_strict_and_market_scoped(monkeypatch):
     import stock_daily_research.report as engine
@@ -724,3 +755,29 @@ def test_old_indicator_cache_with_unrecognized_break_blocks_sizing():
     assert not execution_price_integrity(report, item)["passed"]
     plan = right_side_execution_plan(report, item)
     assert plan is None or plan["max_units"] is None
+
+
+def test_price_chart_exposes_dated_prices_and_reference_availability():
+    from dataclasses import replace
+
+    item = _item(closes=[100.0] * 59 + [104.0], position=PositionConfig(status="holding", stop_loss=50))
+    metrics = {**item.valuation.metrics, "breakout_pivot": 103.0, "chart_sma60_60": []}
+    item = replace(item, valuation=replace(item.valuation, metrics=metrics))
+
+    chart = price_structure_chart(item)
+    assert chart["currency"] == "USD"
+    assert chart["dated_prices"][0] == ("2026-07-15", "104.00", "103.00", "—", "1,000,000")
+    assert len(chart["dated_prices"]) == 60
+    assert not chart["has_sma60"]
+    assert chart["reference_values"] == [
+        {"label": "結構突破位", "kind": "pivot", "value": "103.00", "drawn": True, "off_scale": False},
+        {"label": "設定停損", "kind": "stop", "value": "50.00", "drawn": False, "off_scale": True},
+    ]
+    assert chart["plot"]["ticks"]
+    assert chart["plot"]["last_y"] > 0
+    assert [kind for kind, _ in chart["plot"]["levels"]] == ["pivot"]
+
+    stale = price_structure_chart(item, reference_ok=False)
+    assert stale["dated_prices"][0] == chart["dated_prices"][0]
+    assert stale["reference_values"][0]["value"] == "待核對"
+    assert stale["projection_days"] == 0

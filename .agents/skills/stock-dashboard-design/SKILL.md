@@ -13,7 +13,7 @@ Use this skill for report UI and UX work. Use `stock-strategy-validation` for sc
 
 ## Files
 
-- `src/stock_daily_research/templates/daily_report.html.j2`: HTML, CSS, responsive rules, and dependency-free UI state.
+- `src/stock_daily_research/templates/daily_report.html.j2` and `price_chart.js.j2`: responsive HTML and on-demand charts from the report's embedded data.
 - `src/stock_daily_research/report.py`: analysis helpers and render context.
 - `src/stock_daily_research/models.py`: immutable data shapes.
 - `tests/test_report.py`: helper, output-structure, and regression tests.
@@ -34,7 +34,7 @@ Use this skill for report UI and UX work. Use `stock-strategy-validation` for sc
 
 Prefer these surfaces, in this order:
 
-1. Morning actions and daily summary for immediate decisions.
+1. A single action list per market for immediate decisions, with separate sections for holdings and watch signals.
 2. Portfolio risk and current holdings for exposure control.
 3. Strategy screener and right-side candidates for review.
 4. Ticker cards for evidence, plans, news, and research state.
@@ -106,4 +106,6 @@ If it fails the gate, improve background validation, evidence text, or an existi
 
 ## 每日首頁
 
-首頁以市場切換連動資料健康、今日行動清單、組合曝險與持股總覽。相同標的的處理理由合併，管線紀錄及損益明細預設收合。三種寬度都要實際切換市場並展開明細。
+首頁依序呈現資料健康、今日行動、組合曝險與持股總覽。每個市場每檔一列，標明停損、事件、10MA 減碼參考與右側加碼檢查各自的理由。持倉風控與觀察股訊號在桌面並排，在手機上下排列。新增的處理理由併入既有標的列。
+
+保留八個主導覽入口。市場按鈕與各自內容區要有可讀的關聯，鍵盤切換時同步焦點、選取狀態及資料。綜合排行的色彩對應五維健診，子策略的策略分使用中性色。需要調整圖表時，確認收盤日、價格軸、幣別與逐日價格和成交量皆可在離線頁面讀取。

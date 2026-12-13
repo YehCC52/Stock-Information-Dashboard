@@ -1629,25 +1629,36 @@ def load_latest_valuation_snapshot(
     ticker: str,
     *,
     before_or_on: date,
+    price_cutoff: date | None = None,
 ) -> ValuationSnapshot | None:
+    """When selecting a close, prefer its session over a later snapshot label."""
     row = conn.execute(
         """
         SELECT as_of_date, source,
-               COALESCE(MAX(CASE WHEN metric_name = 'last_close' THEN retrieved_at END), MAX(retrieved_at)) AS latest_retrieved_at
+               COALESCE(MAX(CASE WHEN metric_name = 'last_close' THEN retrieved_at END), MAX(retrieved_at)) AS latest_retrieved_at,
+               COALESCE(MAX(CASE WHEN metric_name = 'price_history_as_of_date' THEN DATE(SUBSTR(metric_value, 1, 10)) END),
+                        as_of_date) AS session_date
         FROM valuation_snapshots
-        WHERE ticker = ?
-          AND as_of_date <= ?
+        WHERE ticker = :ticker
+          AND as_of_date <= :snapshot_cutoff
           AND metric_value IS NOT NULL
         GROUP BY as_of_date, source
-        ORDER BY as_of_date DESC, latest_retrieved_at DESC
+        HAVING :price_cutoff IS NULL OR (
+            session_date <= :price_cutoff
+            AND MAX(CASE WHEN metric_name = 'last_close' THEN CAST(metric_value AS REAL) END) > 0
+            AND MAX(CASE WHEN metric_name = 'price_history_complete' AND metric_value = 'False' THEN 1 ELSE 0 END) = 0
+        )
+        ORDER BY CASE WHEN :price_cutoff IS NULL THEN as_of_date ELSE session_date END DESC,
+                 latest_retrieved_at DESC, as_of_date DESC
         LIMIT 1
         """,
-        (ticker, before_or_on.isoformat()),
+        {"ticker": ticker, "snapshot_cutoff": before_or_on.isoformat(),
+         "price_cutoff": price_cutoff.isoformat() if price_cutoff else None},
     ).fetchone()
     if not row:
         return None
 
-    as_of_date_text, source, retrieved_at_text = row
+    as_of_date_text, source, retrieved_at_text, _session_date = row
     metric_rows = conn.execute(
         """
         SELECT metric_name, metric_value

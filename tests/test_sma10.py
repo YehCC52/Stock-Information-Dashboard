@@ -53,6 +53,12 @@ def test_reference_each_days_own_average_and_no_new_add_signal():
     assert (third["signal"], third["consecutive_below_days"]) == ("RISK_CONTROL", 3)
     assert reclaimed["signal"] == "ABOVE_OR_ON"
     assert reclaimed["consecutive_below_days"] == 0
+    assert reclaimed["consecutive_on_above_days"] == 1
+    assert reclaimed["above_streak_is_exact"] is True
+    assert third["consecutive_on_above_days"] == 0
+    always_on = calculate_reference(_bars([100] * 12))
+    assert always_on["consecutive_on_above_days"] == 3
+    assert always_on["above_streak_is_exact"] is False
     assert reclaimed["next_flat_close"] == 100
 
 
@@ -95,10 +101,27 @@ def test_two_sources_freshness_conflict_and_history_gap():
     changed["nasdaq"]["bars"][-1]["close"] += 0.02
     conflict = assess_sources("GOOGL", target, changed, settings)
     assert conflict["quality"] == "SOURCE_CONFLICT" and conflict["signal"] == "SIGNAL_UNAVAILABLE"
+    assert conflict["comparison_basis_review"] is False
     missing = _sources(bars)
     del missing["yahoo"]["bars"][-5]
     gap = assess_sources("GOOGL", target, missing, settings)
     assert gap["quality"] == "INSUFFICIENT_HISTORY" and gap["signal"] == "SIGNAL_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("other_close, gap, review", [(99.50, 0.5, False), (99.49, 0.51, True)])
+def test_dual_source_ma_gap_labels_a_basis_review_without_permitting_a_conflict(other_close, gap, review):
+    sources = _sources(_bars([100.0] * 69))
+    sources["nasdaq"]["bars"] = _bars([other_close] * 69)
+    result = assess_sources("GOOGL", date(2026, 12, 3), sources, Sma10Settings())
+    assert result["comparison_sma_gap_pct"] == gap
+    assert result["comparison_basis_review"] is review
+    assert result["comparison_sma10"] == [
+        {"source": "yahoo", "basis": "SPLIT_ADJUSTED", "average": 100.0},
+        {"source": "nasdaq", "basis": "UNKNOWN", "average": other_close},
+    ]
+    assert (result["quality"], result["signal"]) == ("SOURCE_CONFLICT", "SIGNAL_UNAVAILABLE")
+    assert ("口徑待核對" in result["reason"]) is review
+    assert "sma10" not in result and "consecutive_on_above_days" not in result
 
 
 def test_yahoo_float_tail_does_not_turn_equal_closes_into_two_breaks():

@@ -20,6 +20,26 @@
 {% endif %}
 {% endif %}
 
+{% for market in daily.markets if market.review_rows or market.executions %}
+## {{ market.label }}復盤
+
+{% for row in market.review_rows %}
+- [{{ row.headline }}]({{ daily.report_file }}{{ row.anchor }}) · {{ row.detail }}
+{% endfor %}
+{% endfor %}
+
+## 交易日誌
+
+{% if daily.markets|selectattr('executions')|list %}
+{% for market in daily.markets if market.executions %}
+{% for fill in market.executions %}
+- {{ fill.date }} · {{ market.label }} · {{ fill.symbol }} · {{ '買進' if fill.side == 'buy' else '賣出' }} · 數量 {{ '%.12g'|format(fill.shares) }} · 成交價 {{ fill.currency }} {{ '%.12g'|format(fill.price) }}
+{% endfor %}
+{% endfor %}
+{% else %}
+這期沒有已記錄的成交。
+{% endif %}
+
 [完整 report]({{ daily.report_file }}) · 報表產生：{{ daily.generated_label }}
 
 <!-- stock-daily-version: {{ daily.fingerprint }} -->

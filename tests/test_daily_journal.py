@@ -7,7 +7,7 @@ import pytest
 from stock_daily_research.daily_journal import build_daily_journal, compact_daily_brief, publish_daily_review
 from stock_daily_research.models import (
     DailyReport, EarningsDate, NewsArticle, PositionConfig, TickerConfig,
-    TickerHistoryPoint, TickerReport, TickerResearchState, ValuationSnapshot,
+    TickerHistoryPoint, TickerReport, TickerResearchState, TradeFill, TradeJournalEntry, ValuationSnapshot,
 )
 from stock_daily_research.report import validate_report_paths, write_report
 
@@ -145,6 +145,38 @@ def test_unknown_earnings_date_keeps_diary_readable():
     earnings = EarningsDate("NVDA", "NVDA", None, "unknown", None, None, None, None, "yfinance", NOW)
     daily = build_daily_journal(_report([replace(_item(), earnings=earnings)]))
     assert daily["markets"][0]["events"] == []
+
+
+def test_daily_digest_shows_new_risk_and_dated_executions_but_skips_plans(tmp_path):
+    mu = _item("MU")
+    mu = replace(mu, ticker=replace(mu.ticker, position=replace(mu.ticker.position, portfolio_weight=21.25)),
+                 earnings=EarningsDate("MU", "MU", date(2026, 11, 3), "before_market",
+                                       None, None, None, None, "Test exchange", NOW),
+                 valuation=replace(mu.valuation, metrics={**mu.valuation.metrics,
+                     "price_basis": "completed_daily_close", "chart_dates_60": ["2026-10-26", "2026-10-27"],
+                     "chart_close_60": [99, 100], "chart_sma20_60": [98, 101]}))
+    flat = _item("FLAT")
+    flat = replace(flat, ticker=replace(flat.ticker, position=PositionConfig()))
+    tw = _item("2330.TW", market="twse", currency="TWD")
+    us_date = date(2026, 10, 27)
+    trades = [
+        TradeJournalEntry("open", "MU", fills=[TradeFill("old", "buy", date(2026, 10, 26), 98, 10),
+                                               TradeFill("filled", "sell", us_date, 100, 2)]),
+        TradeJournalEntry("planned", "MU", status="planned", entry_date=us_date, entry_price=99, shares=30),
+        TradeJournalEntry("cancelled", "MU", status="cancelled", entry_date=us_date, entry_price=99, shares=40),
+        TradeJournalEntry("tw", "2330.TW", market="twse", currency="TWD", entry_date=DAY, entry_price=1200, shares=10),
+    ]
+    paths = write_report(_report([mu, flat, tw], trade_journal=trades), tmp_path)
+    context = validate_report_paths(paths, DAY)
+    us, taiwan, crypto = context["markets"]
+    assert us["events"][0]["headline"] == "MU｜財報倒數 6 天"
+    assert us["executions"] == [{"date": "2026-10-27", "symbol": "MU", "side": "sell",
+                                 "price": 100.0, "shares": 2.0, "currency": "USD"}]
+    assert taiwan["executions"][0]["currency"] == "TWD" and crypto["executions"] == []
+    markdown = paths.daily_markdown.read_text()
+    assert "21.25%" in markdown and "20MA USD 101.00" in markdown
+    assert "2026-10-27 · 美股 · MU · 賣出 · 數量 2 · 成交價 USD 100" in markdown
+    assert "FLAT" not in markdown and "數量 30" not in markdown and "數量 40" not in markdown
 
 
 def test_review_rejects_a_changed_portfolio_brief_even_when_prices_are_identical(tmp_path):

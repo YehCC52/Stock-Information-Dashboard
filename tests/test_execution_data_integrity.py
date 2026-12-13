@@ -9,7 +9,7 @@ from stock_daily_research.models import (
     PositionConfig, TickerConfig, TickerReport, TickerResearchState, ValuationSnapshot,
 )
 from stock_daily_research.report import (
-    capital_allocation_queue, morning_actions, plan_triggers, right_side_execution_plan,
+    capital_allocation_queue, morning_actions, plan_triggers, render_html_report, right_side_execution_plan,
     strategy_screener, ticker_insights, todays_focus,
 )
 
@@ -51,6 +51,8 @@ def report(item, *, at=AT, report_day=None):
     ("us", "2026-11-06T05:00:00+08:00", "2026-11-05"),
     ("us", "2026-07-11T04:00:00+08:00", "2026-07-10"),
     ("us", "2026-11-08T12:00:00+08:00", "2026-11-06"),
+    ("us", "2026-12-12T04:59:00+08:00", "2026-12-10"),
+    ("us", "2026-12-12T05:00:00+08:00", "2026-12-11"),
     ("us", "2026-11-27T01:00:00+08:00", "2026-11-25"),
     ("us", "2026-11-28T02:00:00+08:00", "2026-11-27"),
     ("twse", "2026-09-29T09:00:00+08:00", "2026-09-24"),
@@ -71,7 +73,8 @@ def test_verified_price_can_pass_execution_gate():
     assert next(g for g in plan["gates"] if g["key"] == "price_integrity")["passed"] is True
 
 
-@pytest.mark.parametrize("problem", ["missing-date", "old-date", "future-bar", "unknown-completion", "open-bar", "chart-mismatch", "infinite-price"])
+@pytest.mark.parametrize("problem", ["missing-date", "old-date", "future-bar", "unknown-completion",
+                                      "open-bar", "cached-open-bar", "chart-mismatch", "infinite-price"])
 def test_unverified_price_blocks_sizing_and_all_price_action_routes(problem):
     item = candidate()
     metrics = item.valuation.metrics
@@ -80,6 +83,7 @@ def test_unverified_price_blocks_sizing_and_all_price_action_routes(problem):
     if problem == "future-bar": metrics["price_history_as_of_date"] = "2026-11-06"
     if problem == "unknown-completion": metrics.pop("technical_history_version")
     if problem == "open-bar": metrics["price_history_complete"] = False
+    if problem == "cached-open-bar": metrics["price_history_complete"] = "False"
     if problem == "chart-mismatch": metrics["chart_dates_60"][-1] = "2026-11-06"
     if problem == "infinite-price": metrics["last_close"] = float("inf")
     context = report(item)
@@ -111,6 +115,24 @@ def test_manual_thesis_review_survives_when_price_actions_are_blocked():
     actions = morning_actions(context)
     assert any(row["label"] == "Thesis" for row in actions)
     assert not any(row["label"] in {"Entry zone", "Add zone", "Stop nearby", "Demand confirmed"} for row in actions)
+
+
+def test_weekend_report_labels_pending_close_at_dashboard_card_and_chart():
+    at = datetime.fromisoformat("2026-12-12T08:00:00+08:00")
+    stale = candidate(price_day="2026-12-10")
+    html = render_html_report(report(stale, at=at))
+    assert '應有交易日 2026-12-11' in html
+    assert 'data-market-price-lag>仍有行情停在 2026-12-10' in html
+    assert 'data-ticker-price-lag>收盤待更新' in html
+    assert 'data-chart-price-lag>圖表使用歷史資料。請等 2026-12-11' in html
+    card = html.split('id="ticker-test"', 1)[1].split('</article>', 1)[0]
+    assert 'class="execution-plan-grid"' not in card
+
+    fresh = candidate(price_day="2026-12-11")
+    html = render_html_report(report(fresh, at=at))
+    assert '產報時收盤行情已確認' in html
+    for marker in ('data-market-price-lag', 'data-ticker-price-lag', 'data-chart-price-lag'):
+        assert marker not in html
 
 
 def test_historical_report_uses_its_own_knowledge_window():

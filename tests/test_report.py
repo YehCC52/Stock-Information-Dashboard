@@ -160,8 +160,8 @@ def test_render_html_report_includes_visual_sections() -> None:
     assert "盤前" in output
     assert "主要風險" in output
     assert "今日焦點" in output
-    assert "今日摘要" in output
-    assert "daily-summary-item" in output
+    assert "市場摘要明細" in output
+    assert 'id="market-actions-us"' in output
     assert "總經日曆" in output
     assert "隔夜 / 盤前" in output
     assert "今日焦點" in output
@@ -190,7 +190,8 @@ def test_render_html_report_includes_visual_sections() -> None:
     assert "持股貢獻明細" in output
     assert "個股卡片" in output
     assert "Nvidia revenue beats" in output
-    assert "+4.00% / 1.8x 成交量" in output
+    assert 'data-report-field="daily_change" class="num change change-pos">+4.00%</td>' in output
+    assert 'data-report-field="volume_vs_20d" class="num valuation-secondary ">1.80x</td>' in output
     assert "5.26T" in output
     assert "持股與損益" in output
     assert "上次報告後的變化" in output
@@ -202,8 +203,8 @@ def test_render_html_report_includes_visual_sections() -> None:
     assert "2026-04-28 15:00 TWN / UTC+8" in output
     assert "行情時間：2026-04-28 11:00 UTC" in output
     assert "資金配置清單" in output
-    assert "事件前暫停" in output
-    assert "避免追高" in output
+    assert "持倉風控" in output
+    assert "觀察股訊號" in output
     assert "window.claude.complete" in output
 
 
@@ -442,8 +443,8 @@ def test_render_html_report_includes_interactive_dashboard_controls() -> None:
     assert output.index('id="market-workspace"') < output.index('<nav class="toc"')
     assert output.count('class="market-tabs"') == 1
     assert 'market-stat-tickers' in output
-    assert 'id="market-summary-list"' in output
-    assert 'function updateMarketSummary(' in output
+    assert 'data-action-list="holding"' in output
+    assert 'data-action-list="watch"' in output
     assert 'function updateMarketWorkspace()' in output
     assert 'is-market-hidden' in output
     assert 'market-header-ticker-count' in output
@@ -452,8 +453,8 @@ def test_render_html_report_includes_interactive_dashboard_controls() -> None:
     assert '"#changes-30d .change-item"' in output
     assert '"#rule-alerts .alert-item"' in output
     assert '"#data-quality tbody tr"' in output
-    assert 'class="section my-book-section" data-funnel-market="us"' in output
-    assert 'class="section my-book-section" data-funnel-market="taiwan"' in output
+    assert 'class="my-book-section" data-funnel-market="us"' in output
+    assert 'class="my-book-section" data-funnel-market="taiwan"' in output
     assert 'market-summary-macro' in output
     assert 'class="morning-tile" data-market="us" href="#ticker-nvda"' in output
     assert "element.matches('a[href^="#ticker-"]')" in output
@@ -613,8 +614,8 @@ def test_render_html_report_marks_imminent_earnings() -> None:
 
     assert "earnings-pill imminent" in output
     assert 'class="earnings-pill imminent" data-market="us"' in output
-    assert "即將公布" in output
-    assert ">今日<" in output
+    assert 'data-action-reason="財報"' in output
+    assert "倒數 0 天" in output
 
 
 def test_days_until_handles_relative_dates() -> None:
@@ -1355,8 +1356,8 @@ def test_adam_reflection_is_visible_but_not_scored() -> None:
     assert "\u4e0d\u7d0d\u5165\u53f3\u5074\u5206\u6578" in scenario["note"]
     assert score is not None
     assert all("Adam" not in reason for reason in score["reasons"])
-    assert 'class="price-line-adam"' in chart
-    assert 'class="price-chart-scenario-divider"' in chart
+    assert chart["projection_days"] == 5
+    assert chart["plot"]["paths"]["adam"]
 
 
 def test_render_html_report_includes_integrated_trading_framework() -> None:
@@ -2497,7 +2498,9 @@ def test_sector_leadership_and_premarket_triage() -> None:
 
 def test_us_sector_map_uses_decision_oriented_groups() -> None:
     cases = [
+        ("AAOI", ["semiconductor"]),
         ("COHR", ["optical networking", "photonics"]),
+        ("LITE", []),
         ("AMD", ["GPU", "CPU", "AI chips"]),
         ("INTC", ["foundry", "CPU", "semiconductor"]),
         ("ARM", ["chip design", "CPU architecture"]),
@@ -2528,7 +2531,9 @@ def test_us_sector_map_uses_decision_oriented_groups() -> None:
     }
 
     assert assigned == {
+        "AAOI": "光通訊／光子元件",
         "COHR": "光通訊／光子元件",
+        "LITE": "光通訊／光子元件",
         "AMD": "CPU",
         "INTC": "CPU",
         "ARM": "CPU",
@@ -3376,7 +3381,8 @@ def test_stop_distance_warnings_filters_to_close_to_stop() -> None:
             articles=[], x_signals=[], earnings=None,
             valuation=ValuationSnapshot(
                 ticker=symbol, as_of_date=date(2026, 5, 12), source="yfinance",
-                metrics={"last_close": last, "previous_close": last},
+                metrics={"last_close": last, "previous_close": last,
+                         "price_history_as_of_date": "2026-05-11", "price_basis": "completed_daily_close"},
                 retrieved_at=datetime(2026, 5, 12, tzinfo=timezone.utc),
             ),
         )
@@ -3387,13 +3393,14 @@ def test_stop_distance_warnings_filters_to_close_to_stop() -> None:
         ticker_reports=[
             holding("NEAR", 101.0, 100.0),   # 1% above stop → danger
             holding("WARN", 104.0, 100.0),   # 4% above → warn
+            holding("AT_BOUNDARY", 105.0, 100.0),
             holding("SAFE", 120.0, 100.0),   # 20% above → excluded
         ],
     )
 
     warnings = stop_distance_warnings(report)
     symbols = [w["symbol"] for w in warnings]
-    assert symbols == ["NEAR", "WARN"]
+    assert symbols == ["NEAR", "WARN", "AT_BOUNDARY"]
     assert warnings[0]["tone"] == "danger"
     assert warnings[1]["tone"] == "warn"
 
@@ -4605,6 +4612,26 @@ def test_strategy_screener_keeps_market_rankings_separate() -> None:
     assert [row["market"] for row in overall["rows"]] == ["us", "taiwan", "crypto"]
     assert [row["rank"] for row in overall["rows"]] == [1, 1, 1]
     assert {row["ticker"] for row in breakout["rows"]} == {"NVDA", "2330.TW", "BTC-USD"}
+
+
+@pytest.mark.parametrize("rsi, label", [
+    (54.99, "動能待確認"), (55, "有效突破觀察"), (72, "有效突破觀察"),
+    (72.01, "動能待確認"), (75, "動能待確認"), (75.01, "強勢過熱"), (None, "RSI 待確認"),
+])
+def test_breakout_review_has_explicit_rsi_boundaries(rsi, label) -> None:
+    from stock_daily_research.report import _breakout_review
+
+    assert _breakout_review(rsi)[0] == label
+
+
+def test_upthrust_and_valuation_text_keep_words_intact() -> None:
+    from stock_daily_research.report import _daily_summary_reasons, zh_text
+
+    assert zh_text("PLTR Upthrust 假突破") == "PLTR Upthrust 假突破"
+    assert zh_text("Up") == "上修"
+    assert zh_text("High valuation context") == "估值偏高"
+    assert zh_text("預估高 估值") == "預估高估值"
+    assert "高 估值" not in _daily_summary_reasons(["High valuation context"])
 
 
 def _score_trend_point(

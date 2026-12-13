@@ -149,6 +149,11 @@ def unverified_legacy_break(metrics):
     return None
 
 
+def daily_bar_marked_incomplete(metrics) -> bool:
+    # SQLite's metric column stores legacy scalar booleans as text.
+    return metrics.get("price_history_complete") in (False, "False")
+
+
 def execution_price_integrity(report, item) -> dict[str, object]:
     """A high technical score cannot make an unverified price actionable."""
     instant = report.generated_at
@@ -180,7 +185,7 @@ def execution_price_integrity(report, item) -> dict[str, object]:
         return result
     version = metrics.get("technical_history_version")
     if (metrics.get("price_basis") not in (None, "completed_daily_close")
-            or metrics.get("price_history_complete") is False
+            or daily_bar_marked_incomplete(metrics)
             or not (metrics.get("price_basis") == "completed_daily_close"
                     or (isinstance(version, (int, float)) and not isinstance(version, bool) and version >= 4))):
         result["detail"] = "日線完成狀態未確認，暫停操作判斷"

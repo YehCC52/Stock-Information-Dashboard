@@ -25,7 +25,7 @@ Keep candidate rankings transparent, market-aware, and testable. A strategy matc
 - Keep technical regime resets decisive: failed trend or risk gates must be able to suppress a superficially strong setup.
 - Penalize negative or unstable EPS before rewarding a large projected EPS-growth percentage.
 - Use market-appropriate benchmarks and trading sessions.
-- Rank within each market so a US universe cannot crowd out Taiwan or crypto.
+- Rank within each market so a US universe cannot crowd out Taiwan or crypto. In substrategy panels, keep the strategy score neutral and label the five-dimension health score separately. The tone belongs to its displayed health score. A higher risk-first score indicates higher review priority.
 - Keep position state and user-authored plans separate from objective setup quality.
 - Do not move calculation logic into Jinja or client-side JavaScript.
 
@@ -33,6 +33,7 @@ Keep candidate rankings transparent, market-aware, and testable. A strategy matc
 
 - Treat 10MA and the 2% proximity flag as holding-risk context. The priority list uses the existing right-side score, breakout and pullback checks, and execution gates.
 - Normalize Yahoo rounding noise only when the second quote confirms it. Both sources must agree on the below-MA streak. Test a close exactly on the MA, a genuine disagreement within the price tolerance, and independence from right-side scoring.
+- When the gap between the two 10MA values exceeds 0.5% of the higher mean, expose both sources and suspend the reduction reference for price-basis review. Keep the per-close tolerance and streak agreement checks.
 - Require 60 matched closes for coverage acceptance. The configured signal lookback controls streak calculation. In historical replays, bound price observations, event creation, and prior runs by the report cutoff.
 
 ## Current Dimensions
@@ -109,4 +110,4 @@ Otherwise keep it as background evidence or omit it.
 
 ## 組合風險
 
-估算停損先採進場均價減兩倍 ATR，再用低於參考價的 20MA 或 60MA。已存停損優先。測試同市場至少 20 組對齊日報酬、相關係數高於 0.85 的相連群組，核對群組已用額度與規劃訂單。單日漲跌達 40% 或部位計價日不明時，核對風控是否暫停。
+估算停損先採進場均價減兩倍 ATR，再用低於參考價的 20MA 或 60MA。已存停損優先。正式停損警示、未設停損且觸及估算位、收盤待核對有各自的呈現。財報與相關性用於持倉優先度，10MA 使用經核對的持倉風險證據。測試同市場至少 20 組對齊日報酬、相關係數高於 0.85 的相連群組，核對群組已用額度與規劃訂單。單日漲跌達 40% 或部位計價日不明時，核對風控是否暫停。
