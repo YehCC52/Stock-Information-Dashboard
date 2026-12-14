@@ -471,6 +471,7 @@ def render_html_report(
         data_quality=data_quality_overview(report),
         portfolio=portfolio_impact_summary(report),
         portfolio_risk=portfolio_risk,
+        portfolio_panels=portfolio_risk_panels(report, portfolio_risk, holding_reviews),
         holding_reviews=holding_reviews,
         dashboard_markets=dashboard_markets(report, holding_reviews, sma10_view, sma10_priority),
         related_tickers=related_ticker_links(report),
@@ -3627,7 +3628,8 @@ def strategy_screener(report: DailyReport, limit_per_market: int = 8) -> dict[st
             for rank, row in enumerate(market_rows, start=1):
                 row["rank"] = rank
                 rows.append(row)
-        strategies.append({"key": key, "label": label, "description": description, "rows": rows})
+        counts = {market: len(candidates[key].get(market, [])) for market in market_order}
+        strategies.append({"key": key, "label": label, "description": description, "rows": rows, "counts": counts})
 
     return {
         "strategies": strategies,
@@ -5804,10 +5806,14 @@ def _holding_repair(item: TickerReport, stop: dict, monitor_row: dict | None) ->
         if value is not None and value > mark:
             levels.setdefault(value, label)
     resistance = [{"price": value, "basis": levels[value]} for value in sorted(levels)[:2]]
+    support = _metric_float(item, "prior_20d_low")
+    if support is not None and support <= 0:
+        support = None
     return {"loss_pct": loss, "days20": days20, "exact20": exact20,
             "days10": ma10.get("consecutive_on_above_days"),
             "exact10": ma10.get("above_streak_is_exact"),
             "quality10": monitor_row.get("quality_label") if monitor_row else None,
+            "support": support, "support_breached": support is not None and mark <= support,
             "resistance": resistance}
 
 
@@ -5865,6 +5871,7 @@ def holding_risk_reviews(report: DailyReport, portfolio_risk: dict, sma10: dict 
             panel["priority"].append({
                 "symbol": symbol, "rank": reasons[0][0],
                 "reasons": [text for _, _, text in reasons], "flags": [flag for _, flag, _ in reasons],
+                "ranks": [rank for rank, _, _ in reasons],
                 "anchor": f"#ticker-{symbol.lower()}",
             })
 
@@ -5877,6 +5884,34 @@ def holding_risk_reviews(report: DailyReport, portfolio_risk: dict, sma10: dict 
         panel["unavailable"] = sum(not row["price_ready"] or row["stop"] is None for row in stops)
         panel["all_safe"] = bool(stops) and all(row["state"] == "ACTIVE_SAFE" for row in stops)
     return result
+
+
+def portfolio_risk_panels(report: DailyReport, risk: dict, reviews: dict) -> dict:
+    """Present the selected market's risk by original currency and stop coverage."""
+    currencies = {item.ticker.symbol: item.ticker.currency.upper() for item in report.ticker_reports}
+    panels = {}
+    for market, summary in risk["market_summaries"].items():
+        missing = [row for row in risk["missing_stops"] if row["market"] == market]
+        incomplete = {currencies[row["symbol"]] for row in missing}
+        rows = [{**row, "complete": row["currency"] not in incomplete}
+                for row in risk["currencies"] if row["market"] == market]
+        # A missing close can prevent a currency bucket from being created.
+        rows.extend({"currency": currency, "complete": False}
+                    for currency in sorted(incomplete - {row["currency"] for row in rows}))
+        stops = reviews[market]["stops"]
+        estimates = [row for row in stops if not row["configured"] and row["price_ready"] and row["stop"] is not None]
+        panels[market] = {
+            "currencies": rows,
+            "converted": summary if len(rows) > 1 and summary["complete"] and summary["risk_complete"] else None,
+            "fx_missing": len(rows) > 1 and not summary["complete"],
+            "positions": len(stops),
+            "configured": sum(row["configured"] for row in stops),
+            "estimated": len(estimates),
+            "atr_estimated": sum(row["basis"].endswith("ATR") for row in estimates),
+            "missing": len(missing),
+            "planned_count": summary["planned_count"],
+        }
+    return panels
 
 
 def portfolio_risk_overview(report: DailyReport, *, candidate: TickerReport | None = None) -> dict[str, object]:
@@ -9734,15 +9769,31 @@ def ticker_sparkline(report: DailyReport, symbol: str) -> str:
     return _sparkline_svg(series)
 
 
+def _cached_valuations(items: list[TickerReport]) -> int:
+    fields = {"market_cap", "trailing_pe", "forward_pe", "ttm_eps", "forward_eps", "next_fy_eps",
+              "analyst_target_mean", "analyst_target_median"}
+    count = 0
+    for item in items:
+        if not item.valuation or not item.ticker.has_fundamentals:
+            continue
+        metrics = item.valuation.metrics
+        available = {key for key in fields if _as_float(metrics.get(key)) is not None}
+        carried = metrics.get("fundamentals_fallback_fields")
+        cached_snapshot = any(warning.startswith("Valuation fallback used:") for warning in item.warnings)
+        if available and (cached_snapshot or isinstance(carried, list) and available.intersection(carried)):
+            count += 1
+    return count
+
+
 def dashboard_markets(report: DailyReport, holding_reviews: dict, sma10: dict, priority_entries: list[dict]) -> dict:
     """Combine reasons per symbol for the market's single action list."""
     result = {}
     monitor = {row["symbol"]: row for row in sma10.get("rows", []) if row["quality"] == "VERIFIED"}
     risk_labels = {
-        "single_weight": "部位比重", "correlation": "族群曝險", "unverified_close": "資料待核對",
-        "formal_alert": "正式停損", "estimated_breach": "估算參考位", "unset": "停損設定", "repair": "結構修復",
+        "single_weight": "部位比重", "unverified_close": "資料待核對", "formal_alert": "正式停損",
     }
-    ma_ranks = {"REDUCE_CANDIDATE": 70, "RISK_CONTROL": 60, "HOLD_WATCH": 50}
+    ma_ranks = {"REDUCE_CANDIDATE": 50, "RISK_CONTROL": 40, "HOLD_WATCH": 50}
+    report_zone = ZoneInfo(report.settings.report_timezone if report.settings else "Asia/Taipei")
     for market in ("us", "taiwan", "crypto"):
         items = [item for item in report.ticker_reports if _market_bucket(item.ticker.market) == market]
         holdings = {item.ticker.symbol for item in items if item.ticker.position.status == "holding"}
@@ -9761,15 +9812,25 @@ def dashboard_markets(report: DailyReport, holding_reviews: dict, sma10: dict, p
             ranks[symbol] = max(ranks.get(symbol, 0), rank)
 
         for row in holding_reviews[market]["priority"]:
-            for flag, reason in zip(row["flags"], row["reasons"]):
+            for flag, reason, rank in zip(row["flags"], row["reasons"], row["ranks"]):
+                if flag not in risk_labels:
+                    continue
                 if flag == "single_weight":
                     reason = reason.partition("，財報倒數")[0]
-                add(row["symbol"], risk_labels[flag], reason, row["rank"])
+                add(row["symbol"], risk_labels[flag], reason, rank)
         if market == "us":
             for symbol in holdings & monitor.keys():
                 row = monitor[symbol]
                 if row["signal"] in ma_ranks:
-                    add(symbol, "10MA 減碼參考", row["reason"], ma_ranks[row["signal"]])
+                    session = date.fromisoformat(row["as_of_date"])
+                    session_start = datetime.combine(session, datetime.min.time(), ZoneInfo("America/New_York"))
+                    session_close = next_session_close("us", session_start)
+                    close_day = session_close.astimezone(report_zone).date() if session_close else None
+                    first = (row["signal"] == "HOLD_WATCH" and row.get("streak_is_exact")
+                             and row.get("consecutive_below_days") == 1)
+                    second = row["signal"] == "REDUCE_CANDIDATE" and row.get("event_on_target_date")
+                    rank = 70 if close_day == report.report_date and (first or second) else ma_ranks[row["signal"]]
+                    add(symbol, "10MA 減碼參考", f"{row['reason']} · {session.isoformat()}", rank)
 
         for action in morning_actions(scoped, limit=None):
             symbol = action["ticker"]
@@ -9787,15 +9848,20 @@ def dashboard_markets(report: DailyReport, holding_reviews: dict, sma10: dict, p
             days = earnings_delta(item, report.report_date) if item.ticker.has_earnings else None
             if days is not None and 0 <= days <= 7:
                 event = earnings_display(item, report.report_date, report.generated_at)
-                add(item.ticker.symbol, "財報", f"倒數 {days} 天 · {event['label']} · {event['detail']}", 65 if days <= 1 else 45)
+                rank = 80 if days <= 1 else 65 if days <= 5 else 45
+                add(item.ticker.symbol, "財報", f"倒數 {days} 天 · {event['label']} · {event['detail']}", rank)
         if market == "us":
             for entry in priority_entries:
                 if entry["symbol"] in reasons:
                     add(entry["symbol"], "右側加碼檢查", entry["status"], 0)
 
+        ordered = sorted(reasons, key=lambda sym: (-ranks[sym], sym))
+        primary = {symbol for symbol in ordered[:5] if ranks[symbol] >= 60}
         actions = {"holding": [], "watch": []}
-        for symbol in sorted(reasons, key=lambda sym: (-ranks[sym], sym)):
-            actions["holding" if symbol in holdings else "watch"].append({
+        more_actions = {"holding": [], "watch": []}
+        for symbol in ordered:
+            target = actions if symbol in primary else more_actions
+            target["holding" if symbol in holdings else "watch"].append({
                 "symbol": symbol, "reasons": list(reasons[symbol]),
             })
         result[market] = {"total": len(items), "valid": len(items) - len(gaps), "gaps": gaps,
@@ -9803,7 +9869,7 @@ def dashboard_markets(report: DailyReport, holding_reviews: dict, sma10: dict, p
                           "dates": sorted({str(g["expected_date"]) for g in guards if g["expected_date"]}),
                           "older_prices": older_prices,
                           "holdings": [item.ticker.display_symbol for item in items if item.ticker.position.status == "holding"],
-                          "actions": actions}
+                          "actions": actions, "more_actions": more_actions, "cached_valuations": _cached_valuations(items)}
     return result
 
 

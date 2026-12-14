@@ -21,8 +21,10 @@ from stock_daily_research.models import (
     ValuationSnapshot,
 )
 from stock_daily_research.report import (
+    dashboard_markets,
     holding_risk_reviews,
     portfolio_risk_overview,
+    portfolio_risk_panels,
     price_structure_chart,
     render_html_report,
     right_side_execution_plan,
@@ -681,9 +683,49 @@ def test_holding_reviews_distinguish_formal_stops_estimates_and_unverified_marks
     assert stops["NVDA"]["stop"]["mark"] == 127.53
     assert stops["NVDA"]["repair"]["days20"] == 60 and not stops["NVDA"]["repair"]["exact20"]
     assert stops["NVDA"]["repair"]["days10"] is None
+    assert stops["NVDA"]["repair"]["support"] == pytest.approx(123.53)
+    assert not stops["NVDA"]["repair"]["support_breached"]
     assert stops["STALE"]["stop"]["distance_pct"] is None and stops["STALE"]["repair"] is None
     assert view["unset"] == view["estimated_breaches"] == view["formal_alerts"] == view["unavailable"] == 1
     assert not view["all_safe"]
+
+
+def test_portfolio_panels_use_original_currencies_and_scope_missing_data():
+    usd = _item("USDHOLD", closes=[100.0] * 59 + [101.0],
+                position=PositionConfig(status="holding", shares=10, avg_cost=100))
+    twd = _item("TWDHOLD", currency="TWD", closes=[100.0] * 60,
+                position=PositionConfig(status="holding", shares=1, stop_loss=88))
+    crypto = _item("BTC-USD", market="crypto", position=usd.ticker.position)
+    report = _report([usd, twd, replace(crypto, valuation=None)])
+    risk = portfolio_risk_overview(report)
+    panels = portfolio_risk_panels(report, risk, holding_risk_reviews(report, risk))
+    us = panels["us"]
+    rows = {row["currency"]: row for row in us["currencies"]}
+    assert (us["configured"], us["positions"], us["estimated"], us["atr_estimated"], us["missing"]) == (1, 2, 1, 1, 0)
+    assert us["fx_missing"] and us["converted"] is None
+    assert rows["USD"]["complete"] and rows["USD"]["open_risk"] == 50
+    assert rows["USD"]["stress_risk"] == pytest.approx(80.30)
+    assert rows["TWD"]["complete"] and rows["TWD"]["open_risk"] == 12
+    assert panels["crypto"]["missing"] == 1 and not panels["crypto"]["currencies"][0]["complete"]
+
+
+def test_dashboard_prioritizes_at_most_five_tickers_and_scopes_cached_fields():
+    items = [_item(f"HELD{i}", position=PositionConfig(status="holding", shares=1, avg_cost=180,
+                                                     portfolio_weight=20)) for i in range(8)]
+    first = items[0]
+    items[0] = replace(first, valuation=replace(first.valuation, metrics={
+        **first.valuation.metrics, "fundamentals_fallback_fields": ["forward_pe"],
+    }))
+    report = _report(items)
+    panels = dashboard_markets(report, holding_risk_reviews(report, portfolio_risk_overview(report)), {}, [])
+    us = panels["us"]
+    assert [row["symbol"] for row in us["actions"]["holding"]] == [f"HELD{i}" for i in range(5)]
+    assert [row["symbol"] for row in us["more_actions"]["holding"]] == [f"HELD{i}" for i in range(5, 8)]
+    assert all(label == "部位比重" for queue in (us["actions"], us["more_actions"])
+               for row in queue["holding"] for label, _ in row["reasons"])
+    assert us["cached_valuations"] == us["valid"] - 7 == 1
+    assert panels["taiwan"]["cached_valuations"] == 0
+
 
 def test_correlation_limit_is_strict_and_market_scoped(monkeypatch):
     import stock_daily_research.report as engine

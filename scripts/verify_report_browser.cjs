@@ -36,6 +36,7 @@ async function verifyRows(page, expected, market) {
   assert.equal(new Set(queuedSymbols).size, queuedSymbols.length, 'a ticker should occur once in the action queue');
   assert.ok(queuedSymbols.every(symbol => expected[symbol] && bucket(expected[symbol].market) === market),
     'action rows must all belong to the selected market');
+  assert.ok(await queue.locator('[data-action-symbol]:visible').count() <= 5, 'at most five default action rows');
   const tab = page.locator('.market-tabs [aria-selected="true"]');
   assert.equal(await tab.count(), 1);
   assert.equal(await tab.getAttribute('data-market-tab'), market);
@@ -45,6 +46,7 @@ async function verifyRows(page, expected, market) {
   assert.deepEqual(await page.locator('.toc a').evaluateAll(links => links.map(link => document.querySelector(link.hash)?.id)),
     ['data-health-gate','morning-actions','portfolio-overview','strategy-screener','market-overview','earnings','trade-journal','tickers']);
   assert.ok(await page.locator('.toc').evaluate(el => el.scrollWidth <= el.clientWidth), 'navigation should wrap without horizontal scrolling');
+  assert.ok(await page.locator('.toc').evaluate(el => el.previousElementSibling.id === 'market-workspace' && getComputedStyle(el).position === 'sticky'));
   const actual = await page.locator('#valuation-rows tr:visible').evaluateAll(rows => rows.map(row => ({
     symbol: row.dataset.symbol, market: row.dataset.market, delta: row.dataset.earningsDays,
     price: row.cells[1].textContent.trim(),
@@ -165,6 +167,15 @@ async function verifySma10(page, testCase) {
   assert.match(await unusual.locator('[data-strategy-score]').getAttribute('class'), /strategy-score-neutral/);
   assert.doesNotMatch(await unusual.locator('[data-strategy-score]').getAttribute('class'), /health-tone/);
   assert.match(await unusual.locator('[data-health-score]').innerText(), /^健診 \d+$/);
+  assert.equal(await page.locator('#strategy-screen-select option:checked').innerText(), '今日異動（1）');
+  const evidence = unusual.locator('details.strategy-health-evidence');
+  const evidenceControl = evidence.locator('summary');
+  await evidenceControl.focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await evidence.locator('dl').isVisible(), true);
+  assert.match(await evidence.locator('dl').innerText(), /相對動能.+分/);
+  await page.keyboard.press('Space');
+  assert.equal(await evidence.locator('dl').isVisible(), false);
   await page.selectOption('#strategy-screen-select', 'overall');
   const tsla = clean(await group.locator('[data-sma10-symbol="TSLA"]').innerText());
   assert.ok(tsla.includes('來源衝突'));

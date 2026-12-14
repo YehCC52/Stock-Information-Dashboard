@@ -176,10 +176,10 @@ The five-dimension diagnostic and strategy screener live in `report.py`.
 - Do not let a missing fundamental dimension punish ETFs or crypto.
 - A strategy match is a candidate for review, not a buy/sell instruction.
 - Keep the three top sections in this order: per-market data health, deduplicated actions, and market-scoped portfolio risk/holdings. Keep pipeline diagnostics in the health details.
-- Show each ticker once in its market's action list. Put holdings under holding risk and other tickers under watch signals. Keep the reason for each stop, event, 10MA reference, or right-side check on that ticker's row. Use `dashboard_markets` to assemble these rows.
+- Show each ticker once in its market's action list. Use `dashboard_markets` to pick up to five priority tickers across holdings and watch signals, then put other action rows in one disclosure. Keep ongoing estimate breaches and structural price levels in the holding evidence.
 - Taiwan company fundamentals use the dated TWSE/TPEx monthly revenue changes. BTC and ETH each show their own settled funding, US spot ETF flows and global market share with observation time and source.
 - Quarantine daily moves of 40% or more in either direction. Project documented splits from a dated holding basis while conserving total cost. Structural stop estimates are for stress tests. Apply the configured correlation cap to same-market groups above 0.85 with at least 20 aligned daily returns.
-- Distinguish configured stops, estimates for unset stops, and unverified prices. Include concentration and nearby earnings in holding-review priority. Show structure-repair evidence when unrealized losses reach 20% and the close is verified.
+- Distinguish locally configured stops, estimates for unset stops, and unverified prices. Display risk by native currency, and show a converted total only when data and FX allow it. Include concentration and earnings in holding-review priority. For a verified unrealized loss of at least 20%, show the prior 20-session low and resistance as structural references. Use the existing stop and gap model for account risk and sizing.
 - The local research API reads authenticated snapshots and accepts versioned field patches. Exercise a stale revision, existing review metadata and an independent remote read when changing synchronization.
 - Use US 10MA and its 2% proximity flag only for holding-risk review. Keep them out of right-side entry scores, ranking, and execution gates. Reuse the existing breakout and pullback checks in the priority summary.
 - Confirm the completed session, instrument, price basis, and both sources' below-MA streak before emitting a 10MA reduction reference. Keep the 60-close coverage check independent of the signal lookback.
@@ -205,8 +205,9 @@ The five-dimension diagnostic and strategy screener live in `report.py`.
 - Preserve offline HTML, dark/light themes, print behavior, and localStorage interactions.
 - Test at desktop and at 760px/480px. Text, scores, buttons, and market stats must not overlap or create horizontal page overflow.
 - Use the existing market switch event (`stock-daily:market`) for market-scoped UI.
-- Keep the eight primary report links for data health, daily actions, portfolio and holdings, strategy, market context, earnings, trade journal, and ticker detail. Check keyboard market switching, selected states, and tab-to-panel references.
+- Keep the eight primary report links under the market workspace. Verify that sticky links leave headings visible after a jump. Check keyboard market switching, selected states, and tab-to-panel references.
 - In the overall screener, the displayed score and its color both describe five-dimension health. Substrategies show a neutral strategy score and a separately labeled health score with its own tone. Explain that a larger risk-first score means a higher review priority.
+- Count strategy matches before applying market ranking limits. Put the five-dimension reasons in a keyboard- and touch-operable disclosure.
 - Render chart labels and prices in Python. Keep the dated values in the report's embedded JSON and insert charts and daily rows when expanded.
 - A new feature must pass at least three of these checks:
   - changes a daily decision;
@@ -220,6 +221,7 @@ The five-dimension diagnostic and strategy screener live in `report.py`.
 - Cache before network, set timeouts, retry transient failures, and do not retry expected 4xx capability gaps.
 - Isolate failures into warnings so one ticker/provider cannot abort the report.
 - Preserve `source`, `as_of_date`, and retrieval timestamps.
+- Show valuation cache use alongside completed-close health for the same market. Count tickers with displayed cached valuation fields or a usable cached valuation snapshot.
 - When a US close is missing or delayed, check Nasdaq history and Yahoo Chart independently of fundamentals probes. Prefer the newest completed session at the report cutoff and preserve source, dates, and periods for carried company fields.
 - Prefer official Taiwan disclosures for Taiwan-specific fields.
 - yfinance is an unofficial personal-use source; always retain last-known-good fallback behavior.
